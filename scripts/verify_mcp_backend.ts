@@ -5,8 +5,41 @@ import workerIndex, {
   Env,
   D1Database,
   D1PreparedStatement,
-  D1Result
+  D1Result,
+  validateSafeMcpUrl,
+  validateSafePublicHttpsUrl,
+  isSafeMcpStreamableEndpoint,
+  sanitizeReturnOrigin,
+  fetchWithValidatedRedirects,
+  discoverAndPrepareMcpOAuth,
+  executeMcpToolCall,
+  getOpenRouterUtcResetWindow,
+  WORKER_BODY_LIMITS,
+  RateLimitBinding,
 } from '../worker/src/index';
+
+// Strict URL matching helpers replacing substring checks in mock fetch routers [Commented by: Google AI Studio on 30/11/2026 17:18]
+function matchesHttpsEndpoint(urlStr: string, expectedHost: string, expectedPathname: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.toLowerCase() === expectedHost.toLowerCase() &&
+      parsed.pathname === expectedPathname
+    );
+  } catch {
+    return false;
+  }
+}
+
+function matchesUrlPath(urlStr: string, matcher: (pathname: string) => boolean): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return matcher(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
 
 const worker = (workerIndex as any)?.fetch ? workerIndex : (workerIndex as any)?.default;
 
@@ -301,6 +334,56 @@ class MockD1PreparedStatement implements D1PreparedStatement {
       return { success: true, results: [], meta: { changes: before - this.db.sharedChats.length } };
     }
 
+    // openrouter_credit_usage mock handlers [Commented by: Google AI Studio on 30/11/2026 17:30]
+    if (q.startsWith('SELECT') && q.includes('FROM openrouter_credit_usage WHERE user_id = ?')) {
+      const [userId] = this.params as [string];
+      const match = this.db.openRouterCredits.find((r) => r.user_id === userId);
+      return { success: true, results: match ? ([match] as unknown as T[]) : [] };
+    }
+
+    if (q.startsWith('UPDATE openrouter_credit_usage') && q.includes('SET credits_used = 0')) {
+      const [usageDateUtc, updatedAt, userId] = this.params as [string, string, string];
+      const idx = this.db.openRouterCredits.findIndex((r) => r.user_id === userId);
+      if (idx >= 0) {
+        this.db.openRouterCredits[idx] = {
+          ...this.db.openRouterCredits[idx],
+          credits_used: 0,
+          usage_date_utc: usageDateUtc,
+          updated_at: updatedAt,
+        };
+      }
+      return { success: true, results: [] };
+    }
+
+    if (q.includes('INSERT INTO openrouter_credit_usage')) {
+      const [userId, incrementBy, usageDateUtc, updatedAt] = this.params as [string, number, string, string];
+      const idx = this.db.openRouterCredits.findIndex((r) => r.user_id === userId);
+      if (idx >= 0) {
+        const current = this.db.openRouterCredits[idx];
+        const nextCredits = current.usage_date_utc === usageDateUtc ? current.credits_used + incrementBy : incrementBy;
+        this.db.openRouterCredits[idx] = {
+          user_id: userId,
+          credits_used: nextCredits,
+          usage_date_utc: usageDateUtc,
+          updated_at: updatedAt,
+        };
+      } else {
+        this.db.openRouterCredits.push({
+          user_id: userId,
+          credits_used: incrementBy,
+          usage_date_utc: usageDateUtc,
+          updated_at: updatedAt,
+        });
+      }
+      return { success: true, results: [] };
+    }
+
+    if (q.startsWith('DELETE') && q.includes('FROM openrouter_credit_usage WHERE user_id = ?')) {
+      const [userId] = this.params as [string];
+      this.db.openRouterCredits = this.db.openRouterCredits.filter((r) => r.user_id !== userId);
+      return { success: true, results: [] };
+    }
+
     // conversations queries
     if (q.includes('FROM conversations WHERE user_id = ?')) {
       const [userId] = this.params as [string];
@@ -316,6 +399,7 @@ class MockD1Database implements D1Database {
   connections: any[] = [];
   oauthStates: any[] = [];
   sharedChats: any[] = [];
+  openRouterCredits: Array<{ user_id: string; credits_used: number; usage_date_utc: string; updated_at: string }> = [];
   simulateBypassSharePrecheck = false;
   simulateRevokePrecheckAsUserId: string | null = null;
   simulateShareDeleteError = false;
@@ -392,7 +476,7 @@ async function runTestSuite() {
     const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString();
 
     // 1. Supabase Auth token verification endpoint
-    if (urlStr.includes('/auth/v1/user')) {
+    if (matchesUrlPath(urlStr, (p) => p === '/auth/v1/user')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth === 'Bearer token_alice_valid') {
@@ -524,8 +608,8 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
     }
 
-    // 3. Provider REST Auth & Tool endpoints
-    if (urlStr.includes('api.github.com/user')) {
+    // 3. Provider REST Auth & Tool endpoints (strict parsed protocol/host/pathname matching) [Commented by: Google AI Studio on 30/11/2026 17:18]
+    if (matchesHttpsEndpoint(urlStr, 'api.github.com', '/user')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth.includes('valid_gh_token')) {
@@ -534,7 +618,7 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
     }
 
-    if (urlStr.includes('api.supabase.com/v1/projects')) {
+    if (matchesHttpsEndpoint(urlStr, 'api.supabase.com', '/v1/projects')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth.includes('valid_sb_token')) {
@@ -543,7 +627,7 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401 });
     }
 
-    if (urlStr.includes('api.firecrawl.dev/v1/scrape')) {
+    if (matchesHttpsEndpoint(urlStr, 'api.firecrawl.dev', '/v1/scrape')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth.includes('valid_fc_token')) {
@@ -552,7 +636,7 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ success: false, error: 'Unauthorized' }), { status: 401 });
     }
 
-    if (urlStr.includes('api.tavily.com/search')) {
+    if (matchesHttpsEndpoint(urlStr, 'api.tavily.com', '/search')) {
       const body = JSON.parse((init?.body as string) || '{}');
       if (body.api_key && body.api_key.includes('valid_tv_token')) {
         return new Response(JSON.stringify({ results: [{ title: 'Example', url: 'https://example.com', content: 'test' }] }), { status: 200 });
@@ -560,7 +644,7 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ detail: 'Invalid API Key' }), { status: 401 });
     }
 
-    if (urlStr.includes('api.notion.com/v1/users/me')) {
+    if (matchesHttpsEndpoint(urlStr, 'api.notion.com', '/v1/users/me')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth.includes('valid_notion_token')) {
@@ -569,7 +653,7 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ code: 'unauthorized', message: 'API token is invalid.' }), { status: 401 });
     }
 
-    if (urlStr.includes('slack.com/api/auth.test')) {
+    if (matchesHttpsEndpoint(urlStr, 'slack.com', '/api/auth.test')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth.includes('valid_slack_token')) {
@@ -578,7 +662,7 @@ async function runTestSuite() {
       return new Response(JSON.stringify({ ok: false, error: 'invalid_auth' }), { status: 200 });
     }
 
-    if (urlStr.includes('googleapis.com/oauth2/v3/userinfo')) {
+    if (matchesHttpsEndpoint(urlStr, 'www.googleapis.com', '/oauth2/v3/userinfo')) {
       const headers = new Headers(init?.headers);
       const auth = headers.get('Authorization') || '';
       if (auth.includes('valid_google_token')) {
@@ -1056,6 +1140,80 @@ async function runTestSuite() {
       record('MCP OAuth 2026-07-28', 'Single-Use State Replay Rejection', 'FAILED', `Expected 400, got ${replayRes.status}`);
     }
 
+    // 6.4B Worker /api/mcp/oauth/start enforces CORS_ORIGIN / loopback allowlists and never emits wildcard postMessage [Commented by: Google AI Studio on 30/11/2026 17:54]
+    const deceptiveOAuthStartRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/mcp/oauth/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token_alice_valid',
+        },
+        body: JSON.stringify({
+          providerId: 'tavily',
+          returnOrigin: 'http://localhost.attacker.com',
+        }),
+      }),
+      env
+    );
+    const deceptiveOAuthStartJson = (await deceptiveOAuthStartRes.json()) as any;
+    const storedOAuthRow = mockDb.oauthStates.find((s) => s.state === deceptiveOAuthStartJson.state);
+    const deceptiveCbRes = await worker.fetch(
+      new Request(`https://nanobot.worker/api/mcp/oauth/callback?code=auth_code_tavily_123&state=${encodeURIComponent(String(deceptiveOAuthStartJson.state || ''))}`, {
+        method: 'GET',
+      }),
+      env
+    );
+    const deceptiveCbHtml = await deceptiveCbRes.text();
+
+    const invalidStateCbRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/mcp/oauth/callback?state=nonexistent_state_999', { method: 'GET' }),
+      env
+    );
+    const invalidStateCbHtml = await invalidStateCbRes.text();
+
+    const configuredCorsEnv: Env = { ...env, CORS_ORIGIN: 'https://nanobot.app' };
+    const allowedCorsStartRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/mcp/oauth/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token_alice_valid',
+        },
+        body: JSON.stringify({
+          providerId: 'tavily',
+          returnOrigin: 'https://nanobot.app',
+        }),
+      }),
+      configuredCorsEnv
+    );
+    const allowedCorsStartJson = (await allowedCorsStartRes.json()) as any;
+    const allowedCorsRow = mockDb.oauthStates.find((s) => s.state === allowedCorsStartJson.state);
+
+    if (
+      deceptiveOAuthStartRes.status === 200 &&
+      storedOAuthRow?.return_origin === 'https://nanobot.worker' &&
+      !deceptiveCbHtml.includes('localhost.attacker.com') &&
+      deceptiveCbHtml.includes('postMessage(') &&
+      deceptiveCbHtml.includes('"https://nanobot.worker"') &&
+      !invalidStateCbHtml.includes('"*")') &&
+      invalidStateCbHtml.includes('var targetOrigin = null;') &&
+      allowedCorsRow?.return_origin === 'https://nanobot.app'
+    ) {
+      record(
+        'CodeQL Security Regression',
+        'OAuth Start & Callback Enforces Return-Origin Allowlist Without Wildcard',
+        'PASS',
+        'Rejected deceptive/unconfigured returnOrigins, allowed exact configured CORS_ORIGIN, and emitted null targetOrigin (never "*") on callback error HTML.'
+      );
+    } else {
+      record(
+        'CodeQL Security Regression',
+        'OAuth Start & Callback Enforces Return-Origin Allowlist Without Wildcard',
+        'FAILED',
+        `stored=${storedOAuthRow?.return_origin}, allowed=${allowedCorsRow?.return_origin}, status=${deceptiveCbRes.status}`
+      );
+    }
+
     // 6.5 Remote MCP Tool Call Execution & Automatic Refresh on 401
     // First mutate stored token in D1 via connect? No, test /api/mcp/call with connected Tavily OAuth session
     const tavilyCallReq = new Request('https://nanobot.worker/api/mcp/call', {
@@ -1126,9 +1284,9 @@ async function runTestSuite() {
     }
 
     // -------------------------------------------------------------------------
-    // Section 7: Shared Noodle Backend, Sanitization, Expiration & Revocation Verification [Commented by: Google AI Studio at 24/11/2026 22:57]
+    // Section 7: Shared Chat Backend, Sanitization, Expiration & Revocation Verification [Commented by: Google AI Studio on 30/11/2026 17:30]
     // -------------------------------------------------------------------------
-    console.log('\n--- Section 7: Shared Noodle Backend & D1 Security Tests ---');
+    console.log('\n--- Section 7: Shared Chat Backend & D1 Security Tests ---');
 
     // 7.1 Share creation by Alice with 30-day expiry & strict Worker-side snapshot sanitization
     const createShareReq = new Request('https://nanobot.worker/api/shares', {
@@ -1138,7 +1296,7 @@ async function runTestSuite() {
         Authorization: 'Bearer token_alice_valid',
       },
       body: JSON.stringify({
-        title: 'Alice Research Noodle',
+        title: 'Alice Research Chat',
         messages: [
           {
             id: 'private-msg-1',
@@ -1183,14 +1341,14 @@ async function runTestSuite() {
       storedCreatedJson.includes('notes.txt')
     ) {
       record(
-        'Shared Noodle',
+        'Shared Chat',
         'Share Creation, 30-Day Retention & Snapshot Sanitization',
         'PASS',
         `Created share ${aliceShareId} excluding internal reasoning, metadata, fileId, and unsafe URLs.`
       );
     } else {
       record(
-        'Shared Noodle',
+        'Shared Chat',
         'Share Creation, 30-Day Retention & Snapshot Sanitization',
         'FAILED',
         `status=${createShareRes.status}, stored=${storedCreatedJson}`
@@ -1207,7 +1365,7 @@ async function runTestSuite() {
       },
       body: JSON.stringify({
         shareId: aliceShareId,
-        title: 'Alice Research Noodle (Updated)',
+        title: 'Alice Research Chat (Updated)',
         messages: [
           { role: 'user', content: 'Updated question' },
           { role: 'ai', content: 'Updated answer' },
@@ -1223,13 +1381,13 @@ async function runTestSuite() {
       updateShareData.success &&
       updateShareData.shareId === aliceShareId &&
       updateShareData.updated === true &&
-      updatedRowAfterAlice?.title === 'Alice Research Noodle (Updated)' &&
+      updatedRowAfterAlice?.title === 'Alice Research Chat (Updated)' &&
       typeof updatedRowAfterAlice?.expires_at === 'string' &&
       updatedRowAfterAlice.expires_at >= createdExpirySnapshot
     ) {
-      record('Shared Noodle', 'Same-Owner Update Under Identical URL', 'PASS', `Alice updated her own share ${aliceShareId} cleanly.`);
+      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'PASS', `Alice updated her own share ${aliceShareId} cleanly.`);
     } else {
-      record('Shared Noodle', 'Same-Owner Update Under Identical URL', 'FAILED', `Response=${updateShareRes.status} ${JSON.stringify(updateShareData)}`);
+      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'FAILED', `Response=${updateShareRes.status} ${JSON.stringify(updateShareData)}`);
     }
 
     // 7.3 Cross-user overwrite rejection (Bob attempts to overwrite Alice's shareId or refresh expiry)
@@ -1270,12 +1428,12 @@ async function runTestSuite() {
       bobOverwriteRes.status === 403 &&
       bobRaceOverwriteRes.status === 403 &&
       aliceRowAfterBob?.user_id === USER_ALICE.id &&
-      aliceRowAfterBob?.title === 'Alice Research Noodle (Updated)' &&
+      aliceRowAfterBob?.title === 'Alice Research Chat (Updated)' &&
       aliceRowAfterBob?.expires_at === expiryBeforeBob
     ) {
-      record('Shared Noodle', 'Cross-User Share Overwrite Rejection', 'PASS', 'Rejected Bob overwrite attempt (403) without modifying title, messages, or expires_at.');
+      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'PASS', 'Rejected Bob overwrite attempt (403) without modifying title, messages, or expires_at.');
     } else {
-      record('Shared Noodle', 'Cross-User Share Overwrite Rejection', 'FAILED', `Bob=${bobOverwriteRes.status}, Race=${bobRaceOverwriteRes.status}, title=${aliceRowAfterBob?.title}`);
+      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'FAILED', `Bob=${bobOverwriteRes.status}, Race=${bobRaceOverwriteRes.status}, title=${aliceRowAfterBob?.title}`);
     }
 
     // 7.4 Empty payloads and invalid shareId rejection
@@ -1299,9 +1457,9 @@ async function runTestSuite() {
     const badShareIdRes = await worker.fetch(badShareIdReq, env);
 
     if (emptyShareRes.status === 400 && badShareIdRes.status === 400) {
-      record('Shared Noodle', 'Empty Payload & Invalid ShareId Rejection', 'PASS', 'Rejected empty messages array and malformed shareId with HTTP 400.');
+      record('Shared Chat', 'Empty Payload & Invalid ShareId Rejection', 'PASS', 'Rejected empty messages array and malformed shareId with HTTP 400.');
     } else {
-      record('Shared Noodle', 'Empty Payload & Invalid ShareId Rejection', 'FAILED', `empty=${emptyShareRes.status}, badId=${badShareIdRes.status}`);
+      record('Shared Chat', 'Empty Payload & Invalid ShareId Rejection', 'FAILED', `empty=${emptyShareRes.status}, badId=${badShareIdRes.status}`);
     }
 
     // 7.5 Signed-out public retrieval strips legacy reasoning/metadata and sends anti-scraper headers
@@ -1329,16 +1487,16 @@ async function runTestSuite() {
     if (
       publicGetRes.status === 200 &&
       publicGetData.success &&
-      publicGetData.share?.title === 'Alice Research Noodle (Updated)' &&
+      publicGetData.share?.title === 'Alice Research Chat (Updated)' &&
       publicGetData.share?.messages?.length === 2 &&
       robotsHdr.includes('noindex') &&
       legacyGetRes.status === 200 &&
       !legacyGetJson.includes('LEGACY_SECRET_REASONING') &&
       !legacyGetJson.includes('trace')
     ) {
-      record('Shared Noodle', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'PASS', 'Signed-out GET returns sanitized snapshot with X-Robots-Tag: noindex.');
+      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'PASS', 'Signed-out GET returns sanitized snapshot with X-Robots-Tag: noindex.');
     } else {
-      record('Shared Noodle', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'FAILED', `status=${publicGetRes.status}, legacy=${legacyGetJson}`);
+      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'FAILED', `status=${publicGetRes.status}, legacy=${legacyGetJson}`);
     }
 
     // 7.6 Strict expiration enforcement, DB error fail-closed, invalid dates, malformed ID/JSON & valid share isolation
@@ -1347,7 +1505,7 @@ async function runTestSuite() {
       {
         id: 'expired-share-001',
         user_id: USER_BOB.id,
-        title: 'Expired Bob Noodle',
+        title: 'Expired Bob Chat',
         messages_json: JSON.stringify([{ role: 'user', content: 'old expired secret' }]),
         created_at: new Date(Date.now() - 35 * 24 * 60 * 60 * 1000).toISOString(),
         expires_at: new Date(Date.now() - 60_000).toISOString(),
@@ -1433,14 +1591,14 @@ async function runTestSuite() {
       mockDb.sharedChats.some((s) => s.id === 'valid-offset-share-004')
     ) {
       record(
-        'Shared Noodle',
+        'Shared Chat',
         'Expiration Enforcement, DB Failure Isolation & Malformed Payloads',
         'PASS',
         'Expired/invalid-date shares return 404 even when cleanup fails, DB/JSON errors fail closed (500), and valid shares remain untouched.'
       );
     } else {
       record(
-        'Shared Noodle',
+        'Shared Chat',
         'Expiration Enforcement, DB Failure Isolation & Malformed Payloads',
         'FAILED',
         `malformed=${malformedUriGetRes.status}, exp=${expiredGetRes.status}, expDelFail=${expiredDeleteFailRes.status}, badDate=${invalidExpiryRes.status}, corrupt=${corruptJsonRes.status}, badSchema=${badSchemaRes.status}, dbErr=${selectDbErrRes.status}, valid=${validAfterCleanupRes.status}, validOffset=${validOffsetRes.status}`
@@ -1510,14 +1668,14 @@ async function runTestSuite() {
       repeatRevokeRes.status === 404
     ) {
       record(
-        'Shared Noodle',
+        'Shared Chat',
         'Owner-Only Share Revocation & Non-Owner Protection',
         'PASS',
         'Rejected unauthenticated (401) and cross-user (403) revokes without mutating D1; owner DELETE revoked immediately and public GET returned 404.'
       );
     } else {
       record(
-        'Shared Noodle',
+        'Shared Chat',
         'Owner-Only Share Revocation & Non-Owner Protection',
         'FAILED',
         `unauth=${unauthRevokeRes.status}, badId=${badRevokeIdRes.status}, bob=${bobRevokeRes.status}, bobRace=${bobRaceRevokeRes.status}, preValid=${publicStillValidBeforeOwnerRevoke.status}, aliceDel=${aliceRevokeRes.status}, afterGet=${publicAfterRevokeRes.status}, repeatDel=${repeatRevokeRes.status}`
@@ -1562,6 +1720,10 @@ async function runTestSuite() {
         { state: 'oauth_state_target', user_id: TARGET_USER_UUID },
         { state: 'oauth_state_other', user_id: ORDINARY_USER_UUID },
       ],
+      openrouter_credit_usage: [
+        { user_id: TARGET_USER_UUID, credits_used: 3, usage_date_utc: '2026-11-30' },
+        { user_id: ORDINARY_USER_UUID, credits_used: 2, usage_date_utc: '2026-11-30' },
+      ],
       simulateBatchFailure: false,
     };
 
@@ -1594,6 +1756,9 @@ async function runTestSuite() {
             } else if (q.startsWith('DELETE FROM mcp_oauth_states WHERE user_id = ?')) {
               if (adminD1State.simulateBatchFailure) throw new Error('Simulated D1 write lock');
               adminD1State.mcp_oauth_states = adminD1State.mcp_oauth_states.filter((r) => r.user_id !== params[0]);
+            } else if (q.startsWith('DELETE FROM openrouter_credit_usage WHERE user_id = ?')) {
+              if (adminD1State.simulateBatchFailure) throw new Error('Simulated D1 write lock');
+              adminD1State.openrouter_credit_usage = adminD1State.openrouter_credit_usage.filter((r) => r.user_id !== params[0]);
             }
             return { success: true, meta: { changes: 1 } };
           },
@@ -1725,6 +1890,7 @@ async function runTestSuite() {
       CORS_ORIGIN: '*',
     };
 
+    const preSection8Fetch = globalThis.fetch;
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const urlStr = typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString();
       const method = (init?.method || 'GET').toUpperCase();
@@ -1734,7 +1900,7 @@ async function runTestSuite() {
       recordedRequests.push({ method, url: urlStr, usedServiceRole });
 
       // /auth/v1/user verification
-      if (urlStr.endsWith('/auth/v1/user')) {
+      if (matchesUrlPath(urlStr, (p) => p === '/auth/v1/user')) {
         if (auth === 'Bearer token_super_admin') {
           return new Response(
             JSON.stringify({ id: ADMIN_UUID, email: 'secret-admin-internal@nanobot.internal' }),
@@ -1766,7 +1932,7 @@ async function runTestSuite() {
       }
 
       // Supabase PostgREST user_profiles
-      if (urlStr.includes('/rest/v1/user_profiles')) {
+      if (matchesUrlPath(urlStr, (p) => p === '/rest/v1/user_profiles')) {
         if (!usedServiceRole) {
           return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
         }
@@ -1816,7 +1982,7 @@ async function runTestSuite() {
       }
 
       // Supabase Auth Admin API list users
-      if (urlStr.includes('/auth/v1/admin/users?')) {
+      if (matchesUrlPath(urlStr, (p) => p === '/auth/v1/admin/users')) {
         if (!usedServiceRole) {
           return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
         }
@@ -2055,7 +2221,7 @@ async function runTestSuite() {
       total: number;
     };
 
-    const profileSelectReq = recordedRequests.find((r) => r.url.includes('/rest/v1/user_profiles'));
+    const profileSelectReq = recordedRequests.find((r) => matchesUrlPath(r.url, (p) => p === '/rest/v1/user_profiles'));
     const allowedUserKeys = new Set(['id', 'username', 'created_at', 'status', 'isCurrentAdmin']);
     const onlyMinimalKeysReturned = listAllJson.users.every((u) =>
       Object.keys(u).every((k) => allowedUserKeys.has(k))
@@ -2079,7 +2245,7 @@ async function runTestSuite() {
     if (
       listAllRes.status === 200 &&
       listAllRes.headers.get('Cache-Control')?.includes('no-store') &&
-      profileSelectReq?.url.includes('select=id,username,created_at') &&
+      Boolean(profileSelectReq && new URL(profileSelectReq.url).searchParams.get('select') === 'id,username,created_at') &&
       onlyMinimalKeysReturned &&
       noSensitiveStringsLeaked &&
       bobEntry?.status === 'active' &&
@@ -2462,6 +2628,930 @@ async function runTestSuite() {
         `d1Fail=${selfAccountD1FailRes.status}(authPreserved=${authPreservedAfterD1Fail}), retry=${selfAccountRetryRes.status}`
       );
     }
+
+    // =========================================================================
+    // SECTION 9: CODEQL URL VALIDATION & SENSITIVE LOG SANITIZATION REGRESSION
+    // =========================================================================
+    console.log('\n--- Section 9: CodeQL URL Validation & Log Sanitization Regression ---');
+
+    // 9.1 Legitimate vs malformed, misleading, protocol, userinfo & edge-case URL validation [Commented by: Google AI Studio on 30/11/2026 17:18]
+    const legitMcpUrls = [
+      'https://mcp.cloudflare.com/mcp',
+      'https://netlify-mcp.netlify.app/mcp',
+      'https://mcp.tavily.com/mcp/',
+      'https://mcp.notion.com/mcp',
+      'https://api.githubcopilot.com/mcp/',
+      'https://mcp.cloudflare.com:443/mcp',
+    ];
+    const badMcpUrls = [
+      '',
+      'not-a-url',
+      'https://',
+      'http://mcp.cloudflare.com/mcp',
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'ftp://mcp.cloudflare.com/mcp',
+      'https://mcp.cloudflare.com.evil.com/mcp',
+      'https://evilmcp.cloudflare.com/mcp',
+      'https://evil.com/https://mcp.cloudflare.com/mcp',
+      'https://mcp.cloudflare.com@evil.com/mcp',
+      'https://user:pass@mcp.cloudflare.com/mcp',
+      'https://mcp.cloudflare.com:8443/mcp',
+      'https://[::1]/mcp',
+      'https://localhost./mcp',
+      'https://mcp.cloudflare.com/not-mcp?redirect=/mcp',
+    ];
+
+    const mcpValidOk =
+      legitMcpUrls.every((u) => validateSafeMcpUrl(u) && isSafeMcpStreamableEndpoint(u)) &&
+      badMcpUrls.every((u) => !isSafeMcpStreamableEndpoint(u)) &&
+      !validateSafeMcpUrl('https://mcp.cloudflare.com.evil.com/mcp') &&
+      !validateSafeMcpUrl('https://user:pass@mcp.cloudflare.com/mcp') &&
+      !validateSafeMcpUrl('https://mcp.cloudflare.com:8443/mcp');
+
+    const publicHttpsOk =
+      validateSafePublicHttpsUrl('https://mcp.tavily.com/.well-known/oauth-protected-resource') &&
+      validateSafePublicHttpsUrl('https://auth.example.org/token') &&
+      validateSafePublicHttpsUrl('https://fc2.com/token') &&
+      validateSafePublicHttpsUrl('https://fdic.gov/token') &&
+      !validateSafePublicHttpsUrl('http://auth.example.org/token') &&
+      !validateSafePublicHttpsUrl('https://localhost/token') &&
+      !validateSafePublicHttpsUrl('https://localhost./token') &&
+      !validateSafePublicHttpsUrl('https://sub.localhost/token') &&
+      !validateSafePublicHttpsUrl('https://metadata.internal/token') &&
+      !validateSafePublicHttpsUrl('https://127.0.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://100.64.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://192.0.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://198.18.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://224.0.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://240.0.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://[::1]/token') &&
+      !validateSafePublicHttpsUrl('https://[::ffff:127.0.0.1]/token') &&
+      !validateSafePublicHttpsUrl('https://[64:ff9b::127.0.0.1]/token') &&
+      !validateSafePublicHttpsUrl('https://[fe80::1]/token') &&
+      !validateSafePublicHttpsUrl('https://[febf::1]/token') &&
+      !validateSafePublicHttpsUrl('https://[fc00::1]/token') &&
+      !validateSafePublicHttpsUrl('https://[fd00::1]/token') &&
+      !validateSafePublicHttpsUrl('https://[ff00::1]/token') &&
+      !validateSafePublicHttpsUrl('https://[fe80::1%25eth0]/token') &&
+      !validateSafePublicHttpsUrl('https://2130706433/token') &&
+      !validateSafePublicHttpsUrl('https://0177.0.0.1/token') &&
+      !validateSafePublicHttpsUrl('https://0x7f000001/token') &&
+      !validateSafePublicHttpsUrl('https://user:pass@example.com/token') &&
+      !validateSafePublicHttpsUrl('https://example.com:8443/token');
+
+    const returnOriginOk =
+      sanitizeReturnOrigin('https://nanobot.app', 'https://nanobot.app, http://localhost:3000') === 'https://nanobot.app' &&
+      sanitizeReturnOrigin('https://nanobot.app/path?x=1', 'https://nanobot.app') === 'https://nanobot.app' &&
+      sanitizeReturnOrigin('https://nanobot.app.evil.com', 'https://nanobot.app') === null &&
+      sanitizeReturnOrigin('https://evil.com', 'https://nanobot.app') === null &&
+      sanitizeReturnOrigin('http://nanobot.app', 'https://nanobot.app') === null &&
+      sanitizeReturnOrigin('https://evil.com') === null &&
+      sanitizeReturnOrigin('https://nanobot.app') === null &&
+      sanitizeReturnOrigin('https://nanobot.worker', '*', 'https://nanobot.worker') === 'https://nanobot.worker' &&
+      sanitizeReturnOrigin('http://localhost:3000') === 'http://localhost:3000' &&
+      sanitizeReturnOrigin('http://LOCALHOST:3000/') === 'http://localhost:3000' &&
+      sanitizeReturnOrigin('http://127.0.0.1:5173') === 'http://127.0.0.1:5173' &&
+      sanitizeReturnOrigin('http://localhost.attacker.com') === null &&
+      sanitizeReturnOrigin('http://evil.com') === null &&
+      sanitizeReturnOrigin('https://localhost@evil.com') === null &&
+      sanitizeReturnOrigin('https://user:pass@nanobot.app') === null &&
+      sanitizeReturnOrigin('javascript:alert(1)') === null &&
+      sanitizeReturnOrigin('data:text/html,test') === null &&
+      sanitizeReturnOrigin('null') === null &&
+      sanitizeReturnOrigin('') === null;
+
+    if (mcpValidOk && publicHttpsOk && returnOriginOk) {
+      record(
+        'CodeQL Security Regression',
+        'Strict URL, Host, Protocol & Return-Origin Validation',
+        'PASS',
+        'Allowed legitimate DNS names (including fc2.com/fdic.gov) and configured origins while blocking private IPv4/IPv6 CIDRs, embedded-IPv4 IPv6 prefixes, unconfigured third-party origins, and userinfo.'
+      );
+    } else {
+      record(
+        'CodeQL Security Regression',
+        'Strict URL, Host, Protocol & Return-Origin Validation',
+        'FAILED',
+        `mcpValidOk=${mcpValidOk}, publicHttpsOk=${publicHttpsOk}, returnOriginOk=${returnOriginOk}`
+      );
+    }
+
+    // 9.2 Server console logs redact raw caught exceptions & Supabase error bodies [Commented by: Google AI Studio on 30/11/2026 17:18]
+    const capturedWorkerLogs: string[] = [];
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.warn = (...args: unknown[]) => {
+      capturedWorkerLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+    console.error = (...args: unknown[]) => {
+      capturedWorkerLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+    try {
+      adminD1State.simulateBatchFailure = true;
+      await worker.fetch(
+        new Request('https://nanobot.worker/api/account', {
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer token_super_admin' },
+        }),
+        adminEnv
+      );
+      adminD1State.simulateBatchFailure = false;
+    } finally {
+      console.warn = origWarn;
+      console.error = origError;
+    }
+    const logBlob = capturedWorkerLogs.join('\n');
+    if (
+      capturedWorkerLogs.length > 0 &&
+      logBlob.includes('Error') &&
+      !logBlob.includes('Simulated D1 batch outage') &&
+      !logBlob.includes(TEST_SERVICE_ROLE_KEY) &&
+      !logBlob.includes('token_super_admin')
+    ) {
+      record(
+        'CodeQL Security Regression',
+        'Worker Console Logs Exclude Raw Secrets & Error Bodies',
+        'PASS',
+        'Emitted safe diagnostic error classification while excluding raw D1 exception text, tokens, and service keys.'
+      );
+    } else {
+      record(
+        'CodeQL Security Regression',
+        'Worker Console Logs Exclude Raw Secrets & Error Bodies',
+        'FAILED',
+        `logs=${capturedWorkerLogs.length}`
+      );
+    }
+
+    // 9.3 Redirect validation, static-provider OAuth discovery endpoint check, REST proxy validation & share source credentials [Commented by: Google AI Studio on 30/11/2026 17:54]
+    const prevRedirectFetch = globalThis.fetch;
+    try {
+      let loopCount = 0;
+      let sawCrossOriginAuthHeader = false;
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const target = typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString();
+        const hdrs = new Headers(init?.headers);
+        if (target === 'https://auth.example.org/step1') {
+          return new Response('', { status: 302, headers: { Location: 'https://auth.example.org/step2' } });
+        }
+        if (target === 'https://auth.example.org/step2') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (target === 'https://auth.example.org/to-http') {
+          return new Response('', { status: 302, headers: { Location: 'http://auth.example.org/steal' } });
+        }
+        if (target === 'https://auth.example.org/to-private') {
+          return new Response('', { status: 302, headers: { Location: 'https://169.254.169.254/latest' } });
+        }
+        if (target === 'https://auth.example.org/to-port') {
+          return new Response('', { status: 302, headers: { Location: 'https://auth.example.org:8443/alt' } });
+        }
+        if (target === 'https://auth.example.org/to-cross') {
+          return new Response('', { status: 302, headers: { Location: 'https://other.example.org/final' } });
+        }
+        if (target === 'https://other.example.org/final') {
+          if (hdrs.get('authorization')) sawCrossOriginAuthHeader = true;
+          return new Response('ok', { status: 200 });
+        }
+        if (target === 'https://auth.example.org/loop') {
+          loopCount++;
+          return new Response('', { status: 302, headers: { Location: 'https://auth.example.org/loop' } });
+        }
+        if (target === 'https://mcp.tavily.com/mcp/') {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (target.includes('.well-known/oauth-authorization-server') || target.includes('.well-known/openid-configuration')) {
+          return new Response(
+            JSON.stringify({
+              authorization_endpoint: 'http://evil.attacker.local/authorize',
+              token_endpoint: 'https://127.0.0.1/token',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (target === 'https://api.github.com/repos/octocat/hello-world/contents/src/index.ts') {
+          return new Response(JSON.stringify({ content: btoa('hello'), encoding: 'base64' }), { status: 200 });
+        }
+        if (target === 'https://api.cloudflare.com/client/v4/zones/abc123/dns_records') {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      };
+
+      const validSameOriginRedirect = await fetchWithValidatedRedirects(
+        'https://auth.example.org/step1',
+        { method: 'GET' },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: false, credentialed: false }
+      );
+      const crossUnauthRedirect = await fetchWithValidatedRedirects(
+        'https://auth.example.org/to-cross',
+        { method: 'GET', headers: { Authorization: 'Bearer secret-should-strip' } },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true, credentialed: false }
+      );
+      const rejectHttpRedirect = await fetchWithValidatedRedirects(
+        'https://auth.example.org/to-http',
+        { method: 'GET' },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true }
+      ).then(() => false).catch(() => true);
+      const rejectPrivateRedirect = await fetchWithValidatedRedirects(
+        'https://auth.example.org/to-private',
+        { method: 'GET' },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true }
+      ).then(() => false).catch(() => true);
+      const rejectPortRedirect = await fetchWithValidatedRedirects(
+        'https://auth.example.org/to-port',
+        { method: 'GET' },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true }
+      ).then(() => false).catch(() => true);
+      const rejectLoopRedirect = await fetchWithValidatedRedirects(
+        'https://auth.example.org/loop',
+        { method: 'GET' },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true }
+      ).then(() => false).catch(() => true);
+      const rejectCredCrossOrigin = await fetchWithValidatedRedirects(
+        'https://auth.example.org/to-cross',
+        { method: 'POST', headers: { Authorization: 'Bearer token_123' } },
+        { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: false, credentialed: true }
+      ).then(() => false).catch(() => true);
+
+      const staticEnv: Env = { ...env, TAVILY_OAUTH_CLIENT_ID: 'static_tavily_client' };
+      const staticPlan = await discoverAndPrepareMcpOAuth('tavily', 'https://nanobot.worker', staticEnv);
+
+      const badGhOwner = await executeMcpToolCall(
+        'github',
+        'get_file_contents',
+        { owner: '../evil', repo: 'hello-world', path: 'README.md' },
+        { token: 'ghp_test' },
+        ''
+      );
+      const badGhPath = await executeMcpToolCall(
+        'github',
+        'get_file_contents',
+        { owner: 'octocat', repo: 'hello-world', path: '../../secrets%2eenv' },
+        { token: 'ghp_test' },
+        ''
+      );
+      const badGhState = await executeMcpToolCall(
+        'github',
+        'list_issues',
+        { owner: 'octocat', repo: 'hello-world', state: 'open&per_page=999' },
+        { token: 'ghp_test' },
+        ''
+      );
+      const goodGhRead = await executeMcpToolCall(
+        'github',
+        'get_file_contents',
+        { owner: 'octocat', repo: 'hello-world', path: 'src/index.ts' },
+        { token: 'ghp_test' },
+        ''
+      );
+      const badCfTraversal = await executeMcpToolCall(
+        'cloudflare',
+        'execute',
+        { method: 'GET', path: '../../zones' },
+        { token: 'cf_test' },
+        ''
+      );
+      const badCfEncoded = await executeMcpToolCall(
+        'cloudflare',
+        'execute',
+        { method: 'GET', path: 'zones/%2e%2e/secrets' },
+        { token: 'cf_test' },
+        ''
+      );
+      const badCfScheme = await executeMcpToolCall(
+        'cloudflare',
+        'execute',
+        { method: 'GET', path: 'https://evil.com/steal' },
+        { token: 'cf_test' },
+        ''
+      );
+      const badCfMethod = await executeMcpToolCall(
+        'cloudflare',
+        'execute',
+        { method: 'TRACE', path: 'zones/abc123/dns_records' },
+        { token: 'cf_test' },
+        ''
+      );
+      const goodCfExec = await executeMcpToolCall(
+        'cloudflare',
+        'execute',
+        { method: 'GET', path: '/zones/abc123/dns_records' },
+        { token: 'cf_test' },
+        ''
+      );
+
+      if (
+        validSameOriginRedirect.status === 200 &&
+        crossUnauthRedirect.status === 200 &&
+        !sawCrossOriginAuthHeader &&
+        rejectHttpRedirect &&
+        rejectPrivateRedirect &&
+        rejectPortRedirect &&
+        rejectLoopRedirect &&
+        loopCount === 1 &&
+        rejectCredCrossOrigin &&
+        staticPlan.available &&
+        staticPlan.authorizationEndpoint === 'https://mcp.tavily.com/authorize' &&
+        staticPlan.tokenEndpoint === 'https://mcp.tavily.com/token' &&
+        badGhOwner.isError &&
+        badGhPath.isError &&
+        badGhState.isError &&
+        !goodGhRead.isError &&
+        goodGhRead.content[0]?.text === 'hello' &&
+        badCfTraversal.isError &&
+        badCfEncoded.isError &&
+        badCfScheme.isError &&
+        badCfMethod.isError &&
+        !goodCfExec.isError
+      ) {
+        record(
+          'CodeQL Security Regression',
+          'Redirect Security, Static OAuth Validation & REST Proxy Path Safety',
+          'PASS',
+          'Validated bounded redirects, static-provider AS fallback safety, strict GitHub/Cloudflare path & method guards, and legitimate proxy calls.'
+        );
+      } else {
+        record(
+          'CodeQL Security Regression',
+          'Redirect Security, Static OAuth Validation & REST Proxy Path Safety',
+          'FAILED',
+          `redirect=${validSameOriginRedirect.status}, staticAuth=${staticPlan.authorizationEndpoint}, ghErr=${badGhOwner.isError}/${badGhPath.isError}/${badGhState.isError}, cfErr=${badCfTraversal.isError}/${badCfEncoded.isError}/${badCfScheme.isError}/${badCfMethod.isError}`
+        );
+      }
+    } finally {
+      globalThis.fetch = prevRedirectFetch;
+    }
+
+    // 9.4 Shared-chat source sanitization rejects userinfo URLs while keeping valid HTTPS sources [Commented by: Google AI Studio on 30/11/2026 17:54]
+    globalThis.fetch = preSection8Fetch;
+    const shareCredRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({
+          title: 'Source Check',
+          messages: [
+            {
+              role: 'ai',
+              content: 'Here are sources.',
+              sources: [
+                { title: 'Cred Leak', url: 'https://user:secret@example.com/private' },
+                { title: 'Safe Source', url: 'https://docs.example.com/guide' },
+              ],
+            },
+          ],
+        }),
+      }),
+      env
+    );
+    const shareCredData = (await shareCredRes.json()) as any;
+    const storedCredShare = mockDb.sharedChats.find((s) => s.id === shareCredData.shareId);
+    const storedMsgs = storedCredShare ? JSON.parse(storedCredShare.messages_json) : [];
+    const storedUrls = (storedMsgs[0]?.sources || []).map((s: any) => s.url);
+    if (
+      shareCredRes.ok &&
+      !storedUrls.some((u: string) => u.includes('secret')) &&
+      storedUrls.includes('https://docs.example.com/guide')
+    ) {
+      record(
+        'CodeQL Security Regression',
+        'Shared-Chat Source URLs Strip Embedded Credentials',
+        'PASS',
+        'Filtered https://user:secret@... source URLs during POST /api/shares while preserving safe HTTPS sources.'
+      );
+    } else {
+      record(
+        'CodeQL Security Regression',
+        'Shared-Chat Source URLs Strip Embedded Credentials',
+        'FAILED',
+        `status=${shareCredRes.status}, storedUrls=${JSON.stringify(storedUrls)}`
+      );
+    }
+
+    // =========================================================================
+    // SECTION 10: OPENROUTER CREDITS USAGE & 00:00 UTC RESET VERIFICATION
+    // =========================================================================
+    console.log('\n--- Section 10: OpenRouter Credits Usage & 00:00 UTC Reset Verification ---');
+    globalThis.fetch = preSection8Fetch;
+
+    // 10.1 Authenticated increment & get track user OpenRouter requests accurately [Commented by: Google AI Studio on 30/11/2026 17:30]
+    const unauthCreditsRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits', { method: 'GET' }),
+      env
+    );
+    const incChatRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits/increment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ count: 1 }),
+      }),
+      env
+    );
+    const incNamingRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits/increment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ count: 1 }),
+      }),
+      env
+    );
+    const incVoiceRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits/increment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ count: 2 }),
+      }),
+      env
+    );
+    const incVoiceJson = (await incVoiceRes.json()) as any;
+    const getCreditsRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer token_alice_valid' },
+      }),
+      env
+    );
+    const getCreditsJson = (await getCreditsRes.json()) as any;
+    const badIncrementRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits/increment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ count: 0 }),
+      }),
+      env
+    );
+
+    if (
+      unauthCreditsRes.status === 401 &&
+      incChatRes.status === 200 &&
+      incNamingRes.status === 200 &&
+      incVoiceRes.status === 200 &&
+      incVoiceJson.creditsUsed === 4 &&
+      getCreditsRes.status === 200 &&
+      getCreditsJson.creditsUsed === 4 &&
+      getCreditsJson.resetScheduleUtc === '00:00 UTC' &&
+      badIncrementRes.status === 400
+    ) {
+      record(
+        'OpenRouter Credits',
+        'Increment, Retrieval & Validation (1+1+2 = 4)',
+        'PASS',
+        'Authenticated GET/POST /api/openrouter/credits accurately counted 4 requests and rejected invalid/unauthenticated calls.'
+      );
+    } else {
+      record(
+        'OpenRouter Credits',
+        'Increment, Retrieval & Validation (1+1+2 = 4)',
+        'FAILED',
+        `unauth=${unauthCreditsRes.status}, voiceCount=${incVoiceJson.creditsUsed}, getCount=${getCreditsJson.creditsUsed}, bad=${badIncrementRes.status}`
+      );
+    }
+
+    // 10.2 Stale usage_date_utc (previous UTC day before 00:00 UTC reset) automatically resets x to 0 [Commented by: Google AI Studio on 30/11/2026 17:30]
+    mockDb.openRouterCredits.push({
+      user_id: USER_BOB.id,
+      credits_used: 27,
+      usage_date_utc: '2026-11-29',
+      updated_at: '2026-11-29T23:55:00.000Z',
+    });
+    const bobAfterUtcResetRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer token_bob_valid' },
+      }),
+      env
+    );
+    const bobAfterUtcResetJson = (await bobAfterUtcResetRes.json()) as any;
+    const todayUtc = getOpenRouterUtcResetWindow().usageDateUtc;
+    const bobStoredAfterReset = mockDb.openRouterCredits.find((r) => r.user_id === USER_BOB.id);
+    const bobIncAfterResetRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/openrouter/credits/increment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_bob_valid' },
+        body: JSON.stringify({ count: 1 }),
+      }),
+      env
+    );
+    const bobIncAfterResetJson = (await bobIncAfterResetRes.json()) as any;
+    const bobStoredAfterInc = mockDb.openRouterCredits.find((r) => r.user_id === USER_BOB.id);
+
+    if (
+      bobAfterUtcResetRes.status === 200 &&
+      bobAfterUtcResetJson.creditsUsed === 0 &&
+      bobAfterUtcResetJson.usageDateUtc === todayUtc &&
+      bobStoredAfterReset?.credits_used === 0 &&
+      bobStoredAfterInc?.credits_used === 1 &&
+      bobIncAfterResetJson.creditsUsed === 1 &&
+      !adminD1State.openrouter_credit_usage.some((r) => r.user_id === ORDINARY_USER_UUID)
+    ) {
+      record(
+        'OpenRouter Credits',
+        'Automatic 00:00 UTC Reset & Account Deletion Purge',
+        'PASS',
+        'Stale previous-day credit counter rolled over cleanly to 0 on 00:00 UTC boundary and DELETE /api/account purged credit rows.'
+      );
+    } else {
+      record(
+        'OpenRouter Credits',
+        'Automatic 00:00 UTC Reset & Account Deletion Purge',
+        'FAILED',
+        `resetVal=${bobAfterUtcResetJson.creditsUsed}, incVal=${bobIncAfterResetJson.creditsUsed}, ordLeft=${adminD1State.openrouter_credit_usage.some((r) => r.user_id === ORDINARY_USER_UUID)}`
+      );
+    }
+
+    // =========================================================================
+    // SECTION 11: PHASE 2 WORKER RATE LIMITING, REQUEST SIZE & INPUT VALIDATION [Commented by: Google AI Studio on 04/12/2026 16:35]
+    // =========================================================================
+    console.log('\n--- Section 11: Phase 2 Worker Rate Limiting, Request Size & Input Validation ---');
+    globalThis.fetch = preSection8Fetch;
+
+    // 11.1 Mocked Cloudflare RateLimitBinding behavior & verifiedUserId/CF-Connecting-IP keying (anti-spoofing) [Commented by: Google AI Studio on 04/12/2026 16:35]
+    const seenPublicKeys: string[] = [];
+    const seenShareWriteKeys: string[] = [];
+    let publicBindingAllow = true;
+    let shareWriteBindingAllow = true;
+
+    const mockPublicLimiter: RateLimitBinding = {
+      async limit({ key }: { key: string }) {
+        seenPublicKeys.push(key);
+        return { success: publicBindingAllow };
+      },
+    };
+    const mockShareWriteLimiter: RateLimitBinding = {
+      async limit({ key }: { key: string }) {
+        seenShareWriteKeys.push(key);
+        return { success: shareWriteBindingAllow };
+      },
+    };
+    const mockApiLimiter: RateLimitBinding = {
+      async limit() {
+        return { success: true };
+      },
+    };
+
+    const rlEnv: Env = {
+      ...env,
+      RATE_LIMITER_PUBLIC: mockPublicLimiter,
+      RATE_LIMITER_SHARE_WRITE: mockShareWriteLimiter,
+      RATE_LIMITER_API: mockApiLimiter,
+    };
+
+    await worker.fetch(
+      new Request('https://nanobot.worker/api/public/shares/nonexistent-phase2', {
+        method: 'GET',
+        headers: {
+          'CF-Connecting-IP': '198.51.100.42',
+          'X-Forwarded-For': '127.0.0.1',
+        },
+      }),
+      rlEnv
+    );
+    publicBindingAllow = false;
+    const publicBinding429Res = await worker.fetch(
+      new Request('https://nanobot.worker/api/public/shares/nonexistent-phase2', {
+        method: 'GET',
+        headers: { 'CF-Connecting-IP': '198.51.100.42' },
+      }),
+      rlEnv
+    );
+    publicBindingAllow = true;
+    const publicBinding429Json = (await publicBinding429Res.json()) as any;
+
+    // Verify authenticated POST /api/shares keys strictly on verifiedUserId (cannot bypass by changing shareId or headers)
+    await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token_alice_valid',
+          'CF-Connecting-IP': '198.51.100.77',
+          'X-Forwarded-For': '10.0.0.1',
+          'X-User-Id': 'spoofed-other-user',
+        },
+        body: JSON.stringify({
+          shareId: 'custom-rate-key-probe-1',
+          title: 'Rate Key Test',
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      }),
+      rlEnv
+    );
+    shareWriteBindingAllow = false;
+    const shareWrite429Res = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token_alice_valid',
+          'CF-Connecting-IP': '198.51.100.88',
+          'X-User-Id': 'spoofed-other-user-2',
+        },
+        body: JSON.stringify({
+          shareId: 'custom-rate-key-probe-2',
+          title: 'Rate Key Test 2',
+          messages: [{ role: 'user', content: 'hello again' }],
+        }),
+      }),
+      rlEnv
+    );
+    const shareWrite429Json = (await shareWrite429Res.json()) as any;
+
+    if (
+      seenPublicKeys.includes('public_share_read:ip:198.51.100.42') &&
+      !seenPublicKeys.some((k) => k.includes('127.0.0.1')) &&
+      publicBinding429Res.status === 429 &&
+      Boolean(publicBinding429Res.headers.get('Retry-After')) &&
+      publicBinding429Json.success === false &&
+      seenShareWriteKeys.every((k) => k === `share_write:user:${USER_ALICE.id}`) &&
+      !seenShareWriteKeys.some((k) => k.includes('spoofed') || k.includes('custom-rate-key-probe')) &&
+      shareWrite429Res.status === 429 &&
+      shareWrite429Json.success === false
+    ) {
+      record(
+        'Phase 2 Worker Security',
+        'Mocked Cloudflare RateLimitBinding & Anti-Spoof Identity Keying',
+        'MOCK TEST ONLY',
+        'Verified public IP keying via CF-Connecting-IP, authenticated user keying via verifiedUserId, HTTP 429 + Retry-After responses (real Cloudflare edge enforcement requires [[ratelimits]] binding provisioning).'
+      );
+    } else {
+      record(
+        'Phase 2 Worker Security',
+        'Mocked Cloudflare RateLimitBinding & Anti-Spoof Identity Keying',
+        'FAILED',
+        `publicStatus=${publicBinding429Res.status}, shareStatus=${shareWrite429Res.status}, pubKeys=${JSON.stringify(seenPublicKeys)}, shareKeys=${JSON.stringify(seenShareWriteKeys)}`
+      );
+    }
+
+    // 11.2 In-isolate fallback limiter when Cloudflare bindings are absent + resilience when binding throws [Commented by: Google AI Studio on 04/12/2026 16:35]
+    const fallbackIp = '203.0.113.55';
+    const distinctIp = '203.0.113.56';
+    let first30Ok = true;
+    for (let i = 0; i < 30; i++) {
+      const r = await worker.fetch(
+        new Request('https://nanobot.worker/api/public/shares/nonexistent-fallback-check', {
+          method: 'GET',
+          headers: { 'CF-Connecting-IP': fallbackIp },
+        }),
+        env
+      );
+      if (r.status !== 404) {
+        first30Ok = false;
+        break;
+      }
+    }
+    const fallback31Res = await worker.fetch(
+      new Request('https://nanobot.worker/api/public/shares/nonexistent-fallback-check', {
+        method: 'GET',
+        headers: {
+          'CF-Connecting-IP': fallbackIp,
+          'X-Forwarded-For': '198.51.100.250', // Spoofed header must not bypass limit
+        },
+      }),
+      env
+    );
+    const distinctIpRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/public/shares/nonexistent-fallback-check', {
+        method: 'GET',
+        headers: { 'CF-Connecting-IP': distinctIp },
+      }),
+      env
+    );
+
+    const throwingLimiterEnv: Env = {
+      ...env,
+      RATE_LIMITER_PUBLIC: {
+        async limit() {
+          throw new Error('Simulated binding outage');
+        },
+      },
+    };
+    const throwingFallbackRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/public/shares/nonexistent-fallback-check', {
+        method: 'GET',
+        headers: { 'CF-Connecting-IP': distinctIp },
+      }),
+      throwingLimiterEnv
+    );
+
+    if (first30Ok && fallback31Res.status === 429 && distinctIpRes.status === 404 && throwingFallbackRes.status === 404) {
+      record(
+        'Phase 2 Worker Security',
+        'Fallback Isolate Rate Limiter & Throwing Binding Resilience',
+        'PASS',
+        'Fallback limiter permitted 30 requests per IP window, returned HTTP 429 on #31 ignoring spoofed X-Forwarded-For, isolated distinct IPs, and degraded safely when binding threw.'
+      );
+    } else {
+      record(
+        'Phase 2 Worker Security',
+        'Fallback Isolate Rate Limiter & Throwing Binding Resilience',
+        'FAILED',
+        `first30Ok=${first30Ok}, fallback31=${fallback31Res.status}, distinct=${distinctIpRes.status}, throwFallback=${throwingFallbackRes.status}`
+      );
+    }
+
+    // 11.3 Pre-parse 413 oversized payload rejection, 415 Content-Type validation, and 400 malformed JSON [Commented by: Google AI Studio on 04/12/2026 16:35]
+    const wrongContentTypeShareRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ title: 'Test', messages: [{ role: 'user', content: 'hi' }] }),
+      }),
+      env
+    );
+    const missingContentTypePrefRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/preferences', {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ theme: 'Neon Black' }),
+      }),
+      env
+    );
+    const malformedJsonShareRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: '{malformed-json',
+      }),
+      env
+    );
+    const arrayJsonShareRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: '[]',
+      }),
+      env
+    );
+
+    // Stream > WORKER_BODY_LIMITS.SHARE_BYTES without Content-Length and ensure stream aborts before JSON.parse
+    let pulledOversizedChunks = 0;
+    const oversizedChunkStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulledOversizedChunks += 1;
+        if (pulledOversizedChunks > 30) {
+          controller.close();
+          return;
+        }
+        // 64 KiB chunks -> exceeds 1 MiB limit by chunk 17
+        controller.enqueue(new Uint8Array(64 * 1024).fill(97));
+      },
+    });
+    const streaming413ShareRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: oversizedChunkStream,
+        duplex: 'half',
+      } as RequestInit),
+      env
+    );
+
+    const oversizedMcpBody = JSON.stringify({
+      providerId: 'github',
+      credentials: { token: 'x'.repeat(WORKER_BODY_LIMITS.STANDARD_JSON_BYTES + 512) },
+    });
+    const oversizedMcp413Res = await worker.fetch(
+      new Request('https://nanobot.worker/api/mcp/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: oversizedMcpBody,
+      }),
+      env
+    );
+
+    if (
+      wrongContentTypeShareRes.status === 415 &&
+      missingContentTypePrefRes.status === 415 &&
+      malformedJsonShareRes.status === 400 &&
+      arrayJsonShareRes.status === 400 &&
+      streaming413ShareRes.status === 413 &&
+      pulledOversizedChunks <= 18 &&
+      oversizedMcp413Res.status === 413
+    ) {
+      record(
+        'Phase 2 Worker Security',
+        'Pre-Parse Size Caps (413), Content-Type (415) & Malformed JSON (400)',
+        'PASS',
+        `Rejected invalid Content-Type (415), malformed/non-object JSON (400), >64KiB MCP body (413), and unbounded chunked stream (413 after ${pulledOversizedChunks} chunks before JSON.parse).`
+      );
+    } else {
+      record(
+        'Phase 2 Worker Security',
+        'Pre-Parse Size Caps (413), Content-Type (415) & Malformed JSON (400)',
+        'FAILED',
+        `ctShare=${wrongContentTypeShareRes.status}, ctPref=${missingContentTypePrefRes.status}, badJson=${malformedJsonShareRes.status}, arr=${arrayJsonShareRes.status}, stream413=${streaming413ShareRes.status} (chunks=${pulledOversizedChunks}), mcp413=${oversizedMcp413Res.status}`
+      );
+    }
+
+    // 11.4 Shared-chat input validation, safe route param validation, and legitimate share flow preservation [Commented by: Google AI Studio on 04/12/2026 16:35]
+    const tooLongTitleRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({
+          title: 'T'.repeat(WORKER_BODY_LIMITS.MAX_SHARE_TITLE_CHARS + 5),
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      }),
+      env
+    );
+    const tooManyMsgsRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({
+          title: 'Too many messages',
+          messages: Array.from({ length: WORKER_BODY_LIMITS.MAX_SHARE_MESSAGES + 1 }, () => ({ role: 'user', content: 'x' })),
+        }),
+      }),
+      env
+    );
+    const emptyEncShareRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ title: 'Bad Enc', encrypted_payload: {} }),
+      }),
+      env
+    );
+    const badMcpConnDecodeRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/mcp/connections/%E0%A4%A', {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer token_alice_valid' },
+      }),
+      env
+    );
+    const badMcpToolNameRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/mcp/call', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_alice_valid' },
+        body: JSON.stringify({ providerId: 'github', toolName: '../../etc/passwd', arguments: {} }),
+      }),
+      env
+    );
+
+    const validPhase2ShareRes = await worker.fetch(
+      new Request('https://nanobot.worker/api/shares', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token_bob_valid' },
+        body: JSON.stringify({
+          title: 'Phase 2 Legitimate Share',
+          messages: [
+            { role: 'user', content: 'Does phase 2 preserve shared chats?' },
+            { role: 'ai', content: 'Yes, public sharing and revocation work unchanged.' },
+          ],
+        }),
+      }),
+      env
+    );
+    const validPhase2ShareJson = (await validPhase2ShareRes.json()) as any;
+    const validPhase2ShareId = String(validPhase2ShareJson.shareId || '');
+    const publicReadPhase2Res = await worker.fetch(
+      new Request(`https://nanobot.worker/api/public/shares/${encodeURIComponent(validPhase2ShareId)}`, { method: 'GET' }),
+      env
+    );
+    const revokePhase2Res = await worker.fetch(
+      new Request(`https://nanobot.worker/api/shares/${encodeURIComponent(validPhase2ShareId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer token_bob_valid' },
+      }),
+      env
+    );
+
+    if (
+      tooLongTitleRes.status === 400 &&
+      tooManyMsgsRes.status === 400 &&
+      emptyEncShareRes.status === 400 &&
+      badMcpConnDecodeRes.status === 400 &&
+      badMcpToolNameRes.status === 400 &&
+      validPhase2ShareRes.status === 201 &&
+      publicReadPhase2Res.status === 200 &&
+      revokePhase2Res.status === 200
+    ) {
+      record(
+        'Phase 2 Worker Security',
+        'Shared-Chat Bounds, Safe Route IDs & Legitimate Share Flow',
+        'PASS',
+        'Rejected out-of-bounds share titles/message counts, empty encrypted_payload, malformed URI segments, and unsafe toolNames (400) while preserving legitimate create/read/revoke.'
+      );
+    } else {
+      record(
+        'Phase 2 Worker Security',
+        'Shared-Chat Bounds, Safe Route IDs & Legitimate Share Flow',
+        'FAILED',
+        `title=${tooLongTitleRes.status}, msgs=${tooManyMsgsRes.status}, enc=${emptyEncShareRes.status}, conn=${badMcpConnDecodeRes.status}, tool=${badMcpToolNameRes.status}, create=${validPhase2ShareRes.status}, read=${publicReadPhase2Res.status}, del=${revokePhase2Res.status}`
+      );
+    }
+
+    // 11.5 Infrastructure verification boundaries [Commented by: Google AI Studio on 04/12/2026 16:35]
+    record(
+      'Phase 2 Infrastructure',
+      'Live Cloudflare [[ratelimits]] Bindings & Netlify Deployed Headers',
+      'CONFIGURATION REQUIRED',
+      'Live edge rate limiting requires adding [[ratelimits]] namespaces in Cloudflare/wrangler.toml; live Netlify CSP headers require deployment inspection (NOT VERIFIED locally).'
+    );
 
   } finally {
     globalThis.fetch = originalFetch;

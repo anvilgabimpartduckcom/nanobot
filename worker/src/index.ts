@@ -21,9 +21,17 @@ export interface D1Database {
   exec(query: string): Promise<D1Result>;
 }
 
-// Configured Cloudflare Worker runtime environment interface with D1, auth, and MCP OAuth client secret bindings [Commented by: Google AI Studio at 22/11/2026 11:48]
+// Cloudflare Workers Rate Limiting API binding contract (compatible with [[ratelimits]] bindings) [Commented by: Google AI Studio on 04/12/2026 16:30]
+export interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
+// Configured Cloudflare Worker runtime environment interface with D1, auth, optional rate limits, and MCP OAuth client secret bindings [Commented by: Google AI Studio on 04/12/2026 16:30]
 export interface Env {
   DB: D1Database;
+  RATE_LIMITER_PUBLIC?: RateLimitBinding;
+  RATE_LIMITER_SHARE_WRITE?: RateLimitBinding;
+  RATE_LIMITER_API?: RateLimitBinding;
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
@@ -98,9 +106,276 @@ function validateSafeId(id: string): boolean {
   return /^[a-zA-Z0-9_\-.:]{1,128}$/.test(id);
 }
 
-// Strict allowlist sanitizer for shared noodle snapshots excluding internal reasoning, private metadata, credentials, and local file IDs [Commented by: Google AI Studio at 24/11/2026 22:57]
+// Validate MCP tool identifiers cleanly (allowing namespaced slash/dot forms without path traversal) [Commented by: Google AI Studio on 04/12/2026 16:30]
+function validateSafeToolName(name: string): boolean {
+  return /^[a-zA-Z0-9_\-.:/]{1,128}$/.test(name) && !name.includes('..');
+}
+
+// Request body byte limits and shared-chat structural caps enforced before JSON parsing [Commented by: Google AI Studio on 04/12/2026 16:30]
+export const WORKER_BODY_LIMITS = {
+  SHARE_BYTES: 1024 * 1024, // 1 MiB max for shared-chat snapshots
+  STANDARD_JSON_BYTES: 64 * 1024, // 64 KiB max for MCP, preferences, and credits JSON bodies
+  CONVERSATION_JSON_BYTES: 512 * 1024, // 512 KiB max for legacy conversation/output JSON bodies
+  MAX_SHARE_MESSAGES: 500,
+  MAX_SHARE_TITLE_CHARS: 300,
+  MAX_SHARE_MESSAGE_CONTENT_CHARS: 200_000,
+  MAX_SHARE_SOURCES_PER_MESSAGE: 100,
+  MAX_SHARE_SOURCE_URL_CHARS: 2048,
+  MAX_SHARE_ATTACHMENTS_PER_MESSAGE: 50,
+} as const;
+
+type WorkerRateLimitTier =
+  | 'public_share_read'
+  | 'public_oauth_callback'
+  | 'public_discovery'
+  | 'api_ip_burst'
+  | 'share_write'
+  | 'mcp_write'
+  | 'account_admin_sensitive'
+  | 'user_api_standard';
+
+interface RateLimitTierConfig {
+  limit: number;
+  periodSeconds: number;
+  bindingKey: 'RATE_LIMITER_PUBLIC' | 'RATE_LIMITER_SHARE_WRITE' | 'RATE_LIMITER_API';
+}
+
+const RATE_LIMIT_TIER_CONFIG: Record<WorkerRateLimitTier, RateLimitTierConfig> = {
+  public_share_read: { limit: 30, periodSeconds: 60, bindingKey: 'RATE_LIMITER_PUBLIC' },
+  public_oauth_callback: { limit: 20, periodSeconds: 60, bindingKey: 'RATE_LIMITER_PUBLIC' },
+  public_discovery: { limit: 60, periodSeconds: 60, bindingKey: 'RATE_LIMITER_PUBLIC' },
+  api_ip_burst: { limit: 180, periodSeconds: 60, bindingKey: 'RATE_LIMITER_PUBLIC' },
+  share_write: { limit: 20, periodSeconds: 60, bindingKey: 'RATE_LIMITER_SHARE_WRITE' },
+  mcp_write: { limit: 40, periodSeconds: 60, bindingKey: 'RATE_LIMITER_API' },
+  account_admin_sensitive: { limit: 30, periodSeconds: 60, bindingKey: 'RATE_LIMITER_API' },
+  user_api_standard: { limit: 60, periodSeconds: 60, bindingKey: 'RATE_LIMITER_API' },
+};
+
+const MAX_FALLBACK_RATE_LIMIT_ENTRIES = 2000;
+const isolateFallbackRateBuckets = new Map<string, { count: number; resetAtMs: number }>();
+
+// Derive public client IP strictly from Cloudflare's trusted CF-Connecting-IP header (never spoofable X-Forwarded-For) [Commented by: Google AI Studio on 04/12/2026 16:30]
+function getTrustedClientIp(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP');
+  if (typeof cfIp === 'string') {
+    const trimmed = cfIp.trim();
+    if (trimmed && /^[0-9a-fA-F:.]{2,64}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return 'unattributed-client';
+}
+
+function checkIsolateFallbackRateLimit(
+  rateKey: string,
+  limit: number,
+  periodSeconds: number,
+  nowMs: number = Date.now()
+): { allowed: boolean; retryAfterSeconds: number } {
+  if (isolateFallbackRateBuckets.size >= MAX_FALLBACK_RATE_LIMIT_ENTRIES) {
+    for (const [existingKey, bucket] of isolateFallbackRateBuckets.entries()) {
+      if (bucket.resetAtMs <= nowMs) {
+        isolateFallbackRateBuckets.delete(existingKey);
+      }
+      if (isolateFallbackRateBuckets.size < MAX_FALLBACK_RATE_LIMIT_ENTRIES) {
+        break;
+      }
+    }
+    if (isolateFallbackRateBuckets.size >= MAX_FALLBACK_RATE_LIMIT_ENTRIES) {
+      const oldestKey = isolateFallbackRateBuckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        isolateFallbackRateBuckets.delete(oldestKey);
+      }
+    }
+  }
+
+  const windowMs = periodSeconds * 1000;
+  const existing = isolateFallbackRateBuckets.get(rateKey);
+  if (!existing || existing.resetAtMs <= nowMs) {
+    isolateFallbackRateBuckets.set(rateKey, { count: 1, resetAtMs: nowMs + windowMs });
+    return { allowed: true, retryAfterSeconds: periodSeconds };
+  }
+
+  if (existing.count >= limit) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAtMs - nowMs) / 1000)),
+    };
+  }
+
+  existing.count += 1;
+  return { allowed: true, retryAfterSeconds: periodSeconds };
+}
+
+// Enforce Cloudflare Rate Limiting API binding when provisioned, falling back safely to bounded isolate windows [Commented by: Google AI Studio on 04/12/2026 16:30]
+async function enforceWorkerRateLimit(
+  env: Env,
+  tier: WorkerRateLimitTier,
+  identityKey: string
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  const cfg = RATE_LIMIT_TIER_CONFIG[tier];
+  const safeIdentity = identityKey.trim().slice(0, 128) || 'anonymous';
+  const rateKey = `${tier}:${safeIdentity}`;
+  const binding = env[cfg.bindingKey];
+
+  if (binding && typeof binding.limit === 'function') {
+    try {
+      const result = await binding.limit({ key: rateKey });
+      if (!result || result.success !== true) {
+        return { allowed: false, retryAfterSeconds: cfg.periodSeconds };
+      }
+      return { allowed: true, retryAfterSeconds: cfg.periodSeconds };
+    } catch (err) {
+      console.warn('Rate limiter binding notice:', getSafeLogErrorLabel(err));
+    }
+  }
+
+  return checkIsolateFallbackRateLimit(rateKey, cfg.limit, cfg.periodSeconds);
+}
+
+function rateLimitErrorResponse(
+  origin: string | null,
+  allowedOrigin: string,
+  retryAfterSeconds: number
+): Response {
+  const headers = getCorsHeaders(origin, allowedOrigin);
+  headers.set('Content-Type', 'application/json');
+  headers.set('Retry-After', String(Math.max(1, retryAfterSeconds)));
+  headers.set('Cache-Control', 'no-store');
+  return new Response(
+    JSON.stringify({
+      success: false,
+      error: 'Too many requests. Please wait a moment and try again.',
+    }),
+    { status: 429, headers }
+  );
+}
+
+type JsonBodyReadResult =
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; status: 400 | 413 | 415; error: string };
+
+// Validate Content-Type, check Content-Length, enforce streaming byte limit before JSON.parse, and require JSON object [Commented by: Google AI Studio on 04/12/2026 16:30]
+async function readValidatedJsonBody(
+  request: Request,
+  maxBytes: number
+): Promise<JsonBodyReadResult> {
+  const rawContentType = request.headers.get('Content-Type') || '';
+  const mediaType = rawContentType.split(';')[0].trim().toLowerCase();
+  if (mediaType !== 'application/json' && !mediaType.endsWith('+json')) {
+    return {
+      ok: false,
+      status: 415,
+      error: 'Unsupported Media Type: Content-Type must be application/json.',
+    };
+  }
+
+  const rawContentLength = request.headers.get('Content-Length');
+  if (rawContentLength !== null) {
+    const trimmedLength = rawContentLength.trim();
+    if (!/^\d+$/.test(trimmedLength)) {
+      return { ok: false, status: 400, error: 'Invalid Content-Length header.' };
+    }
+    const declaredBytes = Number(trimmedLength);
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) {
+      return { ok: false, status: 400, error: 'Invalid Content-Length header.' };
+    }
+    if (declaredBytes > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Payload Too Large: Request body exceeds maximum allowed size of ${maxBytes} bytes.`,
+      };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: false, status: 400, error: 'Request body must not be empty.' };
+  }
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  const reader = request.body.getReader();
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 413,
+          error: `Payload Too Large: Request body exceeds maximum allowed size of ${maxBytes} bytes.`,
+        };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { ok: false, status: 400, error: 'Unable to read request body.' };
+  }
+
+  if (totalBytes === 0) {
+    return { ok: false, status: 400, error: 'Request body must not be empty.' };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const rawText = new TextDecoder('utf-8', { fatal: false }).decode(combined);
+  if (!rawText.trim()) {
+    return { ok: false, status: 400, error: 'Request body must not be empty.' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, status: 400, error: 'Malformed JSON request body.' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, status: 400, error: 'Invalid payload: JSON object is required.' };
+  }
+
+  return { ok: true, data: parsed as Record<string, unknown> };
+}
+
+// OpenRouter free-tier daily credits reset schedule: 00:00 UTC every day [Commented by: Google AI Studio on 30/11/2026 17:27]
+export const OPENROUTER_DAILY_RESET_HOUR_UTC = 0;
+export const OPENROUTER_DAILY_RESET_MINUTE_UTC = 0;
+
+export function getOpenRouterUtcResetWindow(now: Date = new Date()): {
+  usageDateUtc: string;
+  nextResetAtUtc: string;
+} {
+  const usageDateUtc = now.toISOString().slice(0, 10);
+  const nextResetAtUtc = new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() + 1,
+      OPENROUTER_DAILY_RESET_HOUR_UTC,
+      OPENROUTER_DAILY_RESET_MINUTE_UTC,
+      0,
+      0
+    )
+  ).toISOString();
+  return { usageDateUtc, nextResetAtUtc };
+}
+
+// Strict allowlist sanitizer & structural validator for shared chat snapshots excluding internal reasoning, private metadata, credentials, and local file IDs [Commented by: Google AI Studio on 04/12/2026 16:30]
 function sanitizeSharedMessagesForStorage(rawMessages: unknown): {
   valid: boolean;
+  error?: string;
   messages: Array<{
     role: 'user' | 'ai';
     content: string;
@@ -109,7 +384,19 @@ function sanitizeSharedMessagesForStorage(rawMessages: unknown): {
   }>;
 } {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-    return { valid: false, messages: [] };
+    return {
+      valid: false,
+      error: 'Invalid share payload: a non-empty messages array with valid role and string content is required',
+      messages: [],
+    };
+  }
+
+  if (rawMessages.length > WORKER_BODY_LIMITS.MAX_SHARE_MESSAGES) {
+    return {
+      valid: false,
+      error: `Invalid share payload: messages array exceeds maximum allowed count (${WORKER_BODY_LIMITS.MAX_SHARE_MESSAGES}).`,
+      messages: [],
+    };
   }
 
   const sanitized: Array<{
@@ -121,11 +408,23 @@ function sanitizeSharedMessagesForStorage(rawMessages: unknown): {
 
   for (const item of rawMessages) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      return { valid: false, messages: [] };
+      return { valid: false, error: 'Invalid share payload: each message must be a JSON object.', messages: [] };
     }
     const m = item as Record<string, unknown>;
     if ((m.role !== 'user' && m.role !== 'ai') || typeof m.content !== 'string') {
-      return { valid: false, messages: [] };
+      return {
+        valid: false,
+        error: 'Invalid share payload: a non-empty messages array with valid role and string content is required',
+        messages: [],
+      };
+    }
+
+    if (m.content.length > WORKER_BODY_LIMITS.MAX_SHARE_MESSAGE_CONTENT_CHARS) {
+      return {
+        valid: false,
+        error: `Invalid share payload: message content exceeds maximum allowed length (${WORKER_BODY_LIMITS.MAX_SHARE_MESSAGE_CONTENT_CHARS} characters).`,
+        messages: [],
+      };
     }
 
     const cleanMsg: {
@@ -138,15 +437,33 @@ function sanitizeSharedMessagesForStorage(rawMessages: unknown): {
       content: m.content,
     };
 
-    if (Array.isArray(m.sources)) {
+    if (m.sources !== undefined && m.sources !== null) {
+      if (!Array.isArray(m.sources)) {
+        return { valid: false, error: 'Invalid share payload: message sources must be an array.', messages: [] };
+      }
+      if (m.sources.length > WORKER_BODY_LIMITS.MAX_SHARE_SOURCES_PER_MESSAGE) {
+        return {
+          valid: false,
+          error: `Invalid share payload: sources array exceeds maximum allowed count (${WORKER_BODY_LIMITS.MAX_SHARE_SOURCES_PER_MESSAGE}).`,
+          messages: [],
+        };
+      }
       const cleanSources: Array<{ title: string; url: string }> = [];
       for (const rawSource of m.sources) {
-        if (!rawSource || typeof rawSource !== 'object') continue;
+        if (!rawSource || typeof rawSource !== 'object' || Array.isArray(rawSource)) continue;
         const src = rawSource as Record<string, unknown>;
         if (typeof src.url !== 'string') continue;
+        const trimmedSourceUrl = src.url.trim();
+        if (!trimmedSourceUrl || trimmedSourceUrl.length > WORKER_BODY_LIMITS.MAX_SHARE_SOURCE_URL_CHARS) continue;
         try {
-          const parsedUrl = new URL(src.url.trim());
-          if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:') {
+          const parsedUrl = new URL(trimmedSourceUrl);
+          // Reject embedded credentials in shared source URLs [Commented by: Google AI Studio on 30/11/2026 17:54]
+          if (
+            (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:') &&
+            !parsedUrl.username &&
+            !parsedUrl.password &&
+            parsedUrl.hostname.length > 0
+          ) {
             cleanSources.push({
               title: typeof src.title === 'string' ? src.title.slice(0, 300) : '',
               url: parsedUrl.toString(),
@@ -159,10 +476,24 @@ function sanitizeSharedMessagesForStorage(rawMessages: unknown): {
       }
     }
 
-    if (Array.isArray(m.displayAttachments)) {
+    if (m.displayAttachments !== undefined && m.displayAttachments !== null) {
+      if (!Array.isArray(m.displayAttachments)) {
+        return {
+          valid: false,
+          error: 'Invalid share payload: displayAttachments must be an array.',
+          messages: [],
+        };
+      }
+      if (m.displayAttachments.length > WORKER_BODY_LIMITS.MAX_SHARE_ATTACHMENTS_PER_MESSAGE) {
+        return {
+          valid: false,
+          error: `Invalid share payload: displayAttachments exceeds maximum allowed count (${WORKER_BODY_LIMITS.MAX_SHARE_ATTACHMENTS_PER_MESSAGE}).`,
+          messages: [],
+        };
+      }
       const cleanAttachments: Array<{ type: string; name: string }> = [];
       for (const rawAtt of m.displayAttachments) {
-        if (!rawAtt || typeof rawAtt !== 'object') continue;
+        if (!rawAtt || typeof rawAtt !== 'object' || Array.isArray(rawAtt)) continue;
         const att = rawAtt as Record<string, unknown>;
         cleanAttachments.push({
           type: typeof att.type === 'string' && att.type.trim() ? att.type.trim().slice(0, 40) : 'file',
@@ -178,6 +509,40 @@ function sanitizeSharedMessagesForStorage(rawMessages: unknown): {
   }
 
   return { valid: true, messages: sanitized };
+}
+
+// Validate optional encrypted_payload structure stored in shared_chats without permitting malformed or unbounded objects [Commented by: Google AI Studio on 04/12/2026 16:30]
+function validateEncryptedSharePayload(rawPayload: unknown): {
+  valid: boolean;
+  payload?: Record<string, string | number | boolean>;
+  error?: string;
+} {
+  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    return { valid: false, error: 'Invalid share payload: encrypted_payload must be a non-empty JSON object.' };
+  }
+  const entries = Object.entries(rawPayload as Record<string, unknown>);
+  if (entries.length === 0 || entries.length > 16) {
+    return { valid: false, error: 'Invalid share payload: encrypted_payload structure is invalid.' };
+  }
+  const sanitized: Record<string, string | number | boolean> = {};
+  let hasStringData = false;
+  for (const [key, val] of entries) {
+    if (!/^[a-zA-Z0-9_]{1,40}$/.test(key)) {
+      return { valid: false, error: 'Invalid share payload: encrypted_payload contains unsupported field names.' };
+    }
+    if (typeof val === 'string') {
+      if (val.trim().length > 0) hasStringData = true;
+      sanitized[key] = val;
+    } else if ((typeof val === 'number' && Number.isFinite(val)) || typeof val === 'boolean') {
+      sanitized[key] = val;
+    } else {
+      return { valid: false, error: 'Invalid share payload: encrypted_payload fields must be primitive values.' };
+    }
+  }
+  if (!hasStringData) {
+    return { valid: false, error: 'Invalid share payload: encrypted_payload must include encrypted data.' };
+  }
+  return { valid: true, payload: sanitized };
 }
 
 // Server-side AES-GCM credential encryption, SSRF whitelist, and dynamic MCP execution engine [Commented by: Google AI Studio on 31/10/2026 10:31 AM]
@@ -336,21 +701,152 @@ const STATIC_OAUTH_PROVIDERS: Record<string, StaticOAuthConfig> = {
   },
 };
 
-function validateSafeMcpUrl(urlStr: string): boolean {
+// Parse strict dotted-quad IPv4 literal into unsigned 32-bit integer [Commented by: Google AI Studio on 30/11/2026 17:54]
+function parseIpv4ToUint32(host: string): number | null {
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return null;
+  const parts = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return (((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0);
+}
+
+// Check full private, loopback, link-local, CGNAT, multicast, reserved, and special-use IPv4 CIDRs [Commented by: Google AI Studio on 30/11/2026 17:54]
+function isPrivateOrReservedIpv4Uint32(ip: number): boolean {
+  const firstOctet = ip >>> 24;
+  if (firstOctet === 0 || firstOctet === 10 || firstOctet === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+  if ((ip & 0xffc00000) >>> 0 === 0x64400000) return true; // 100.64.0.0/10 (CGNAT)
+  if ((ip >>> 16) === 0xa9fe || (ip >>> 16) === 0xc0a8) return true; // 169.254.0.0/16, 192.168.0.0/16
+  if ((ip & 0xfff00000) >>> 0 === 0xac100000) return true; // 172.16.0.0/12
+  if ((ip & 0xffffff00) >>> 0 === 0xc0000000) return true; // 192.0.0.0/24
+  if ((ip & 0xfffe0000) >>> 0 === 0xc6120000) return true; // 198.18.0.0/15
+  if ((ip >>> 28) >= 0xe) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+// Parse standard IPv6 literal (with :: compression and optional embedded IPv4) into 8 16-bit words [Commented by: Google AI Studio on 30/11/2026 17:54]
+function parseIpv6ToWords(host: string): number[] | null {
+  if (!host || host.includes('%')) return null;
+  const dblIdx = host.indexOf('::');
+  if (dblIdx !== -1 && host.indexOf('::', dblIdx + 2) !== -1) {
+    return null;
+  }
+
+  let working = host;
+  let embeddedV4Words: number[] = [];
+  if (working.includes('.')) {
+    const lastColon = working.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4Part = working.slice(lastColon + 1);
+    const v4Int = parseIpv4ToUint32(v4Part);
+    if (v4Int === null) return null;
+    embeddedV4Words = [(v4Int >>> 16) & 0xffff, v4Int & 0xffff];
+    working = working.slice(0, lastColon);
+    if (working.endsWith(':')) {
+      working += '0';
+    }
+  }
+
+  const parseSegmentList = (segStr: string): number[] | null => {
+    if (!segStr) return [];
+    const parts = segStr.split(':');
+    const out: number[] = [];
+    for (const p of parts) {
+      if (!/^[0-9a-f]{1,4}$/i.test(p)) return null;
+      out.push(parseInt(p, 16));
+    }
+    return out;
+  };
+
+  let words: number[] = [];
+  if (dblIdx !== -1) {
+    const [headRaw, tailRaw] = working.split('::');
+    const head = parseSegmentList(headRaw || '');
+    const tail = parseSegmentList(tailRaw || '');
+    if (!head || !tail) return null;
+    const totalPresent = head.length + tail.length + embeddedV4Words.length;
+    if (totalPresent >= 8) return null;
+    const zeroFill = new Array<number>(8 - totalPresent).fill(0);
+    words = [...head, ...zeroFill, ...tail, ...embeddedV4Words];
+  } else {
+    const parsed = parseSegmentList(working);
+    if (!parsed) return null;
+    words = [...parsed, ...embeddedV4Words];
+  }
+
+  return words.length === 8 ? words : null;
+}
+
+// Check unspecified, loopback, ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), and embedded IPv4 IPv6 prefixes [Commented by: Google AI Studio on 30/11/2026 17:54]
+function isPrivateOrReservedIpv6Words(w: number[]): boolean {
+  if (w.every((x) => x === 0)) return true; // ::/128
+  if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true; // ::1/128
+  if ((w[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local addresses
+  if ((w[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local (fe80::..febf::)
+  if ((w[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+
+  const isIpv4Mapped = w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff;
+  const isIpv4Compatible = w.slice(0, 6).every((x) => x === 0);
+  const isIpv4Translated = w.slice(0, 4).every((x) => x === 0) && w[4] === 0xffff && w[5] === 0;
+  const isNat64WellKnown = w[0] === 0x0064 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0);
+  const isNat64Local = w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0x0001;
+  if (isIpv4Mapped || isIpv4Compatible || isIpv4Translated || isNat64WellKnown || isNat64Local) {
+    const embeddedIpv4 = ((w[6] << 16) | w[7]) >>> 0;
+    return isPrivateOrReservedIpv4Uint32(embeddedIpv4);
+  }
+  return false;
+}
+
+// Check whether hostname refers to localhost, internal domain, or loopback/private IPv4/IPv6 ranges.
+// Note: Cloudflare Workers fetch() does not expose resolved destination IP addresses before connecting,
+// so hostname validation mitigates direct/encoded internal literals and relies on Cloudflare egress controls against DNS rebinding. [Commented by: Google AI Studio on 30/11/2026 17:54]
+function isDisallowedPrivateOrLocalHost(rawHostname: string): boolean {
+  const normalized = rawHostname.toLowerCase().trim().replace(/\.+$/, '');
+  const bareHost =
+    normalized.startsWith('[') && normalized.endsWith(']')
+      ? normalized.slice(1, -1)
+      : normalized;
+
+  if (!bareHost || bareHost.includes('%')) return true;
+  if (
+    bareHost === 'localhost' ||
+    bareHost.endsWith('.localhost') ||
+    bareHost.endsWith('.local') ||
+    bareHost.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  // Only inspect IPv6 syntax when colons are present so legitimate DNS names like fc2.com or fdic.gov are allowed [Commented by: Google AI Studio on 30/11/2026 17:54]
+  if (bareHost.includes(':')) {
+    const ipv6Words = parseIpv6ToWords(bareHost);
+    return ipv6Words === null || isPrivateOrReservedIpv6Words(ipv6Words);
+  }
+
+  // Reject single-label/alternative integer, octal, or hex IPv4 encodings [Commented by: Google AI Studio on 30/11/2026 17:54]
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$/i.test(bareHost)) {
+    const ipv4Int = parseIpv4ToUint32(bareHost);
+    return ipv4Int === null || isPrivateOrReservedIpv4Uint32(ipv4Int);
+  }
+
+  const strictIpv4 = parseIpv4ToUint32(bareHost);
+  if (strictIpv4 !== null) {
+    return isPrivateOrReservedIpv4Uint32(strictIpv4);
+  }
+
+  return false;
+}
+
+// Validate allowlisted remote MCP endpoints with strict HTTPS, no credentials, port 443, and exact domain match [Commented by: Google AI Studio on 28/11/2026 08:03]
+export function validateSafeMcpUrl(urlStr: string): boolean {
   try {
     const u = new URL(urlStr);
     if (u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== '443') return false;
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (isDisallowedPrivateOrLocalHost(host)) {
       return false;
     }
     return ALLOWED_MCP_DOMAINS.some(
@@ -361,30 +857,216 @@ function validateSafeMcpUrl(urlStr: string): boolean {
   }
 }
 
-// Validate dynamic discovery URLs (HTTPS public internet only; blocks loopback/private/metadata IPs) [Commented by: Google AI Studio at 22/11/2026 11:48]
-function validateSafePublicHttpsUrl(urlStr: string): boolean {
+// Validate dynamic discovery URLs (HTTPS public internet only; blocks loopback/private/metadata IPs and credentials) [Commented by: Google AI Studio on 28/11/2026 08:03]
+export function validateSafePublicHttpsUrl(urlStr: string): boolean {
   try {
     const u = new URL(urlStr);
     if (u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local') ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== '443') return false;
+    if (isDisallowedPrivateOrLocalHost(u.hostname)) {
       return false;
     }
     return true;
   } catch {
     return false;
   }
+}
+
+// Execute outbound HTTP fetches with manual redirect handling, bounded hops, loop detection, and target URL re-validation [Commented by: Google AI Studio on 30/11/2026 17:54]
+export async function fetchWithValidatedRedirects(
+  urlStr: string,
+  init: RequestInit = {},
+  options: {
+    validateUrl: (targetUrl: string) => boolean;
+    maxRedirects?: number;
+    allowCrossOrigin?: boolean;
+    credentialed?: boolean;
+  }
+): Promise<Response> {
+  if (!options.validateUrl(urlStr)) {
+    throw new Error('Blocked unsafe outbound URL.');
+  }
+
+  const maxRedirects = typeof options.maxRedirects === 'number' ? options.maxRedirects : 3;
+  const allowCrossOrigin = options.allowCrossOrigin === true && !options.credentialed;
+  const initialOrigin = new URL(urlStr).origin;
+  const visited = new Set<string>([urlStr]);
+
+  let currentUrl = urlStr;
+  let currentInit: RequestInit = { ...init, redirect: 'manual' };
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetch(currentUrl, currentInit);
+    const isRedirect =
+      res.status === 301 ||
+      res.status === 302 ||
+      res.status === 303 ||
+      res.status === 307 ||
+      res.status === 308;
+
+    if (!isRedirect) {
+      return res;
+    }
+
+    const location = res.headers.get('location') || res.headers.get('Location');
+    if (!location) {
+      return res;
+    }
+
+    if (hop >= maxRedirects) {
+      throw new Error('Blocked excessive HTTP redirect chain.');
+    }
+
+    let nextUrlObj: URL;
+    try {
+      nextUrlObj = new URL(location, currentUrl);
+    } catch {
+      throw new Error('Blocked malformed HTTP redirect target.');
+    }
+
+    const nextUrl = nextUrlObj.toString();
+    if (visited.has(nextUrl)) {
+      throw new Error('Blocked HTTP redirect loop.');
+    }
+    if (!options.validateUrl(nextUrl)) {
+      throw new Error('Blocked unsafe HTTP redirect destination.');
+    }
+
+    const isCrossOrigin = nextUrlObj.origin !== initialOrigin;
+    if (isCrossOrigin && !allowCrossOrigin) {
+      throw new Error('Blocked cross-origin redirect on credentialed request.');
+    }
+
+    visited.add(nextUrl);
+    const nextHeaders = new Headers(currentInit.headers);
+    if (isCrossOrigin) {
+      nextHeaders.delete('authorization');
+      nextHeaders.delete('cookie');
+      nextHeaders.delete('apikey');
+      nextHeaders.delete('x-api-key');
+      nextHeaders.delete('proxy-authorization');
+    }
+
+    const currentMethod = (currentInit.method || 'GET').toUpperCase();
+    const shouldDowngradeToGet =
+      res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === 'POST');
+
+    currentUrl = nextUrl;
+    currentInit = {
+      ...currentInit,
+      method: shouldDowngradeToGet ? 'GET' : currentMethod,
+      body: shouldDowngradeToGet ? undefined : currentInit.body,
+      headers: nextHeaders,
+      redirect: 'manual',
+    };
+  }
+
+  throw new Error('Blocked excessive HTTP redirect chain.');
+}
+
+// Execute Supabase management/auth HTTP requests without silently following cross-origin redirects with service credentials [Commented by: Google AI Studio on 30/11/2026 17:54]
+async function fetchSupabaseNoCrossOriginRedirect(urlStr: string, init: RequestInit = {}): Promise<Response> {
+  const initialOrigin = new URL(urlStr).origin;
+  return fetchWithValidatedRedirects(urlStr, init, {
+    validateUrl: (target) => {
+      try {
+        const parsed = new URL(target);
+        return (
+          parsed.origin === initialOrigin &&
+          !parsed.username &&
+          !parsed.password &&
+          (parsed.protocol === 'https:' || parsed.protocol === 'http:')
+        );
+      } catch {
+        return false;
+      }
+    },
+    allowCrossOrigin: false,
+    credentialed: true,
+    maxRedirects: 2,
+  });
+}
+
+// Validate a parsed MCP Streamable HTTP endpoint URL without unsafe substring checks [Commented by: Google AI Studio on 28/11/2026 08:03]
+export function isSafeMcpStreamableEndpoint(urlStr: string): boolean {
+  if (!validateSafeMcpUrl(urlStr)) return false;
+  try {
+    const u = new URL(urlStr);
+    return u.pathname === '/mcp' || u.pathname.startsWith('/mcp/') || u.pathname.endsWith('/mcp');
+  } catch {
+    return false;
+  }
+}
+
+// Validate postMessage return origin strictly against configured CORS_ORIGIN allowlist or loopback dev / trusted same-origin fallback [Commented by: Google AI Studio on 30/11/2026 17:54]
+export function sanitizeReturnOrigin(
+  rawOrigin: string | null | undefined,
+  configuredAllowedOrigin?: string | null,
+  trustedFallbackOrigin?: string | null
+): string | null {
+  if (typeof rawOrigin !== 'string') return null;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password || parsed.origin === 'null') {
+      return null;
+    }
+
+    const configuredRaw = typeof configuredAllowedOrigin === 'string' ? configuredAllowedOrigin.trim() : '';
+    if (configuredRaw && configuredRaw !== '*') {
+      const allowedSet = new Set<string>();
+      for (const candidate of configuredRaw.split(',')) {
+        const cleanCandidate = candidate.trim();
+        if (!cleanCandidate) continue;
+        try {
+          const allowedUrl = new URL(cleanCandidate);
+          if (!allowedUrl.username && !allowedUrl.password && allowedUrl.origin !== 'null') {
+            allowedSet.add(allowedUrl.origin);
+          }
+        } catch {
+          // Ignore malformed allowlist entries
+        }
+      }
+      return allowedSet.has(parsed.origin) ? parsed.origin : null;
+    }
+
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname.toLowerCase() === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return parsed.origin;
+    }
+
+    if (typeof trustedFallbackOrigin === 'string' && trustedFallbackOrigin.trim()) {
+      try {
+        const trustedUrl = new URL(trustedFallbackOrigin.trim());
+        if (
+          !trustedUrl.username &&
+          !trustedUrl.password &&
+          trustedUrl.origin !== 'null' &&
+          parsed.origin === trustedUrl.origin
+        ) {
+          return parsed.origin;
+        }
+      } catch {
+        // Ignore invalid trustedFallbackOrigin
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Extract only non-sensitive error classification for server logs [Commented by: Google AI Studio on 28/11/2026 08:03]
+function getSafeLogErrorLabel(err: unknown): string {
+  if (err instanceof Error && err.name) {
+    return err.name;
+  }
+  return 'UnexpectedError';
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -453,7 +1135,10 @@ async function callRemoteMcpJsonRpc(
     Authorization: `Bearer ${token}`,
   };
 
-  const res = await fetch(mcpUrl, {
+  const mcpRedirectOpts = { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true };
+
+  // Enforce validated non-redirecting MCP JSON-RPC calls [Commented by: Google AI Studio on 30/11/2026 17:54]
+  const res = await fetchWithValidatedRedirects(mcpUrl, {
     method: 'POST',
     headers: baseHeaders,
     body: JSON.stringify({
@@ -463,7 +1148,7 @@ async function callRemoteMcpJsonRpc(
       params,
     }),
     signal,
-  });
+  }, mcpRedirectOpts);
 
   if (!res.ok) {
     return { ok: false, status: res.status, headers: res.headers, data: await res.text().catch(() => '') };
@@ -472,7 +1157,7 @@ async function callRemoteMcpJsonRpc(
   const data = await parseMcpResponsePayload(res);
   // If a pre-2026-07-28 stateful MCP server demands initialize first, negotiate session cleanly
   if (data?.error && /not initialized|session/i.test(String(data.error.message || ''))) {
-    const initRes = await fetch(mcpUrl, {
+    const initRes = await fetchWithValidatedRedirects(mcpUrl, {
       method: 'POST',
       headers: baseHeaders,
       body: JSON.stringify({
@@ -486,17 +1171,17 @@ async function callRemoteMcpJsonRpc(
         },
       }),
       signal,
-    });
+    }, mcpRedirectOpts);
     if (initRes.ok) {
       const sessionId = initRes.headers.get('Mcp-Session-Id');
       const sessionHeaders = sessionId ? { ...baseHeaders, 'Mcp-Session-Id': sessionId } : baseHeaders;
-      await fetch(mcpUrl, {
+      await fetchWithValidatedRedirects(mcpUrl, {
         method: 'POST',
         headers: sessionHeaders,
         body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }),
         signal,
-      }).catch(() => {});
-      const retryRes = await fetch(mcpUrl, {
+      }, mcpRedirectOpts).catch(() => {});
+      const retryRes = await fetchWithValidatedRedirects(mcpUrl, {
         method: 'POST',
         headers: sessionHeaders,
         body: JSON.stringify({
@@ -506,7 +1191,7 @@ async function callRemoteMcpJsonRpc(
           params,
         }),
         signal,
-      });
+      }, mcpRedirectOpts);
       if (!retryRes.ok) {
         return { ok: false, status: retryRes.status, headers: retryRes.headers, data: await retryRes.text().catch(() => '') };
       }
@@ -528,7 +1213,7 @@ function parseWwwAuthenticateHeader(headerValue: string | null): { resourceMetad
 }
 
 // Discover MCP 2026-07-28 Protected Resource Metadata (RFC 9728) & Authorization Server Metadata (RFC 8414) + Client Registration (CIMD / DCR / Static) [Commented by: Google AI Studio at 22/11/2026 11:48]
-async function discoverAndPrepareMcpOAuth(
+export async function discoverAndPrepareMcpOAuth(
   providerId: string,
   workerOrigin: string,
   env: Env
@@ -555,18 +1240,22 @@ async function discoverAndPrepareMcpOAuth(
   let supportedScopes: string[] = [];
   let resourceUri = remoteMcpUrl;
 
-  // Step 1: Probe remote MCP endpoint for 401 WWW-Authenticate / RFC 9728 Protected Resource Metadata
+  // Step 1: Probe remote MCP endpoint for 401 WWW-Authenticate / RFC 9728 Protected Resource Metadata with redirect validation [Commented by: Google AI Studio on 30/11/2026 17:54]
   if (remoteMcpUrl && validateSafeMcpUrl(remoteMcpUrl)) {
     try {
-      const probeRes = await fetch(remoteMcpUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          'MCP-Protocol-Version': '2026-07-28',
+      const probeRes = await fetchWithValidatedRedirects(
+        remoteMcpUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            'MCP-Protocol-Version': '2026-07-28',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
         },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-      });
+        { validateUrl: validateSafeMcpUrl, allowCrossOrigin: true, credentialed: false }
+      );
 
       if (probeRes.status === 401 || probeRes.status === 403) {
         const challenge = parseWwwAuthenticateHeader(probeRes.headers.get('WWW-Authenticate'));
@@ -587,12 +1276,22 @@ async function discoverAndPrepareMcpOAuth(
 
     for (const prmUrl of prmCandidates) {
       try {
-        const prmRes = await fetch(prmUrl, { headers: { Accept: 'application/json' } });
+        const prmRes = await fetchWithValidatedRedirects(
+          prmUrl,
+          { headers: { Accept: 'application/json' } },
+          { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true, credentialed: false }
+        );
         if (prmRes.ok) {
           const prm: any = await prmRes.json().catch(() => null);
           if (prm && Array.isArray(prm.authorization_servers) && prm.authorization_servers.length > 0) {
             authorizationServers = prm.authorization_servers.filter((s: unknown) => typeof s === 'string');
-            if (typeof prm.resource === 'string') resourceUri = prm.resource;
+            // Validate discovered prm.resource before using it [Commented by: Google AI Studio on 30/11/2026 17:54]
+            if (
+              typeof prm.resource === 'string' &&
+              (validateSafeMcpUrl(prm.resource) || validateSafePublicHttpsUrl(prm.resource))
+            ) {
+              resourceUri = prm.resource;
+            }
             if (Array.isArray(prm.scopes_supported)) supportedScopes = prm.scopes_supported;
             break;
           }
@@ -623,10 +1322,21 @@ async function discoverAndPrepareMcpOAuth(
 
     for (const metaUrl of metadataUrls) {
       try {
-        const metaRes = await fetch(metaUrl, { headers: { Accept: 'application/json' } });
+        const metaRes = await fetchWithValidatedRedirects(
+          metaUrl,
+          { headers: { Accept: 'application/json' } },
+          { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: true, credentialed: false }
+        );
         if (metaRes.ok) {
           const parsed: any = await metaRes.json().catch(() => null);
-          if (parsed && parsed.authorization_endpoint && parsed.token_endpoint) {
+          // Reject discovered AS metadata unless both authorization_endpoint and token_endpoint pass HTTPS public validation [Commented by: Google AI Studio on 30/11/2026 17:54]
+          if (
+            parsed &&
+            typeof parsed.authorization_endpoint === 'string' &&
+            typeof parsed.token_endpoint === 'string' &&
+            validateSafePublicHttpsUrl(parsed.authorization_endpoint) &&
+            validateSafePublicHttpsUrl(parsed.token_endpoint)
+          ) {
             asMeta = parsed;
             break;
           }
@@ -648,14 +1358,48 @@ async function discoverAndPrepareMcpOAuth(
   // Step 4: Client Registration Hierarchy per MCP 2026-07-28:
   // (1) Pre-configured static client credentials -> (2) Client ID Metadata Document (CIMD) -> (3) Dynamic Client Registration (RFC 7591)
   if (staticClientId && staticCfg) {
-    const useDiscoveredAs = Boolean(asMeta && asMeta.authorization_endpoint && asMeta.token_endpoint);
+    // Re-verify discovered AS endpoints before selecting them over static config [Commented by: Google AI Studio on 30/11/2026 17:54]
+    const discoveredAuthEndpoint =
+      typeof asMeta?.authorization_endpoint === 'string' &&
+      validateSafePublicHttpsUrl(asMeta.authorization_endpoint)
+        ? asMeta.authorization_endpoint
+        : null;
+    const discoveredTokenEndpoint =
+      typeof asMeta?.token_endpoint === 'string' &&
+      validateSafePublicHttpsUrl(asMeta.token_endpoint)
+        ? asMeta.token_endpoint
+        : null;
+    const useDiscoveredAs = Boolean(discoveredAuthEndpoint && discoveredTokenEndpoint);
+    const finalAuthorizationEndpoint = useDiscoveredAs
+      ? discoveredAuthEndpoint!
+      : staticCfg.authorizationEndpoint;
+    const finalTokenEndpoint = useDiscoveredAs
+      ? discoveredTokenEndpoint!
+      : staticCfg.tokenEndpoint;
+    if (
+      !validateSafePublicHttpsUrl(finalAuthorizationEndpoint) ||
+      !validateSafePublicHttpsUrl(finalTokenEndpoint)
+    ) {
+      return {
+        available: false,
+        mcpEndpoint: CANONICAL_PROVIDER_ENDPOINTS[providerId] || '',
+        scopes: resolvedScopes,
+        reason: 'Blocked unsafe OAuth endpoint URL during provider setup.',
+      };
+    }
+    const safeResource =
+      useDiscoveredAs &&
+      resourceUri &&
+      (validateSafeMcpUrl(resourceUri) || validateSafePublicHttpsUrl(resourceUri))
+        ? resourceUri
+        : undefined;
     return {
       available: true,
-      authorizationEndpoint: useDiscoveredAs ? asMeta.authorization_endpoint : staticCfg.authorizationEndpoint,
-      tokenEndpoint: useDiscoveredAs ? asMeta.token_endpoint : staticCfg.tokenEndpoint,
+      authorizationEndpoint: finalAuthorizationEndpoint,
+      tokenEndpoint: finalTokenEndpoint,
       clientId: staticClientId,
       clientSecret: staticClientSecret,
-      resource: useDiscoveredAs ? (resourceUri || undefined) : undefined,
+      resource: safeResource,
       mcpEndpoint: useDiscoveredAs ? (remoteMcpUrl || CANONICAL_PROVIDER_ENDPOINTS[providerId] || '') : (CANONICAL_PROVIDER_ENDPOINTS[providerId] || ''),
       scopes: staticCfg.scopes.length > 0 ? staticCfg.scopes : resolvedScopes,
       extraAuthParams: staticCfg.extraAuthParams,
@@ -679,18 +1423,22 @@ async function discoverAndPrepareMcpOAuth(
     // Fallback to Dynamic Client Registration (RFC 7591)
     if (asMeta.registration_endpoint && validateSafePublicHttpsUrl(asMeta.registration_endpoint)) {
       try {
-        const regRes = await fetch(asMeta.registration_endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({
-            client_name: 'nanobot',
-            client_uri: workerOrigin,
-            redirect_uris: [callbackUri],
-            grant_types: ['authorization_code', 'refresh_token'],
-            response_types: ['code'],
-            token_endpoint_auth_method: 'none',
-          }),
-        });
+        const regRes = await fetchWithValidatedRedirects(
+          asMeta.registration_endpoint,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              client_name: 'nanobot',
+              client_uri: workerOrigin,
+              redirect_uris: [callbackUri],
+              grant_types: ['authorization_code', 'refresh_token'],
+              response_types: ['code'],
+              token_endpoint_auth_method: 'none',
+            }),
+          },
+          { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: false, credentialed: true }
+        );
         if (regRes.ok) {
           const regData: any = await regRes.json().catch(() => null);
           if (regData && regData.client_id) {
@@ -753,14 +1501,18 @@ async function refreshMcpCredentialsIfNeeded(
       form.set('resource', credentials.resource);
     }
 
-    const tokenRes = await fetch(tokenEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
+    const tokenRes = await fetchWithValidatedRedirects(
+      tokenEndpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
       },
-      body: form.toString(),
-    });
+      { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: false, credentialed: true }
+    );
 
     if (!tokenRes.ok) {
       return { credentials, refreshed: false };
@@ -867,7 +1619,7 @@ async function discoverAndValidateMcpProvider(
   const endpoint = customEndpoint || '';
   const remoteCandidate =
     (credentials.resource && validateSafeMcpUrl(credentials.resource) ? credentials.resource : '') ||
-    (endpoint && endpoint.includes('/mcp') && validateSafeMcpUrl(endpoint) ? endpoint : '');
+    (endpoint && isSafeMcpStreamableEndpoint(endpoint) ? endpoint : '');
 
   try {
     // If connected to a remote Streamable HTTP MCP endpoint via OAuth, perform live MCP 2026-07-28 tools/list first [Commented by: Google AI Studio at 22/11/2026 11:51]
@@ -907,10 +1659,12 @@ async function discoverAndValidateMcpProvider(
           };
         }
 
-        // Verify API token validity with Cloudflare REST API directly
-        const verifyRes = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        // Verify API token validity with Cloudflare REST API without cross-origin redirects [Commented by: Google AI Studio on 30/11/2026 17:54]
+        const verifyRes = await fetchWithValidatedRedirects(
+          'https://api.cloudflare.com/client/v4/user/tokens/verify',
+          { headers: { Authorization: `Bearer ${token}` } },
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!verifyRes.ok) {
           const errText = await verifyRes.text();
@@ -974,10 +1728,12 @@ async function discoverAndValidateMcpProvider(
           };
         }
 
-        // Verify Netlify Personal Access Token against Netlify REST API
-        const userRes = await fetch('https://api.netlify.com/api/v1/user', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        // Verify Netlify Personal Access Token against Netlify REST API without cross-origin redirects [Commented by: Google AI Studio on 30/11/2026 17:54]
+        const userRes = await fetchWithValidatedRedirects(
+          'https://api.netlify.com/api/v1/user',
+          { headers: { Authorization: `Bearer ${token}` } },
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!userRes.ok) {
           const errText = await userRes.text();
@@ -1034,13 +1790,17 @@ async function discoverAndValidateMcpProvider(
       case 'github': {
         const ghUrl = 'https://api.github.com';
         // Verify GitHub Personal Access Token or OAuth Token
-        const userRes = await fetch(`${ghUrl}/user`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'User-Agent': 'nanobot-mcp-client',
-            Accept: 'application/vnd.github.v3+json',
+        const userRes = await fetchWithValidatedRedirects(
+          `${ghUrl}/user`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'User-Agent': 'nanobot-mcp-client',
+              Accept: 'application/vnd.github.v3+json',
+            },
           },
-        });
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!userRes.ok) {
           const errText = await userRes.text();
@@ -1139,12 +1899,16 @@ async function discoverAndValidateMcpProvider(
       case 'supabase': {
         const sbUrl = 'https://api.supabase.com';
         // Verify Supabase Personal Access Token via Management API
-        const projRes = await fetch(`${sbUrl}/v1/projects`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'User-Agent': 'nanobot-mcp-client',
+        const projRes = await fetchWithValidatedRedirects(
+          `${sbUrl}/v1/projects`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'User-Agent': 'nanobot-mcp-client',
+            },
           },
-        });
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!projRes.ok) {
           const errText = await projRes.text();
@@ -1198,14 +1962,18 @@ async function discoverAndValidateMcpProvider(
       case 'firecrawl': {
         const fcUrl = 'https://api.firecrawl.dev';
         // Verify Firecrawl API key
-        const testRes = await fetch(`${fcUrl}/v1/scrape`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
+        const testRes = await fetchWithValidatedRedirects(
+          `${fcUrl}/v1/scrape`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ url: 'https://example.com' }),
           },
-          body: JSON.stringify({ url: 'https://example.com' }),
-        });
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!testRes.ok && testRes.status === 401) {
           return { success: false, tools: [], endpoint: fcUrl, error: 'Invalid Firecrawl API Key' };
@@ -1249,11 +2017,15 @@ async function discoverAndValidateMcpProvider(
 
       case 'tavily': {
         const tvUrl = 'https://api.tavily.com';
-        const verifyRes = await fetch(`${tvUrl}/search`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ api_key: token, query: 'test ping', max_results: 1 }),
-        });
+        const verifyRes = await fetchWithValidatedRedirects(
+          `${tvUrl}/search`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_key: token, query: 'test ping', max_results: 1 }),
+          },
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!verifyRes.ok) {
           return { success: false, tools: [], endpoint: tvUrl, error: 'Invalid Tavily API Key' };
@@ -1288,12 +2060,16 @@ async function discoverAndValidateMcpProvider(
 
       case 'notion': {
         const nUrl = 'https://api.notion.com';
-        const verifyRes = await fetch(`${nUrl}/v1/users/me`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Notion-Version': '2022-06-28',
+        const verifyRes = await fetchWithValidatedRedirects(
+          `${nUrl}/v1/users/me`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Notion-Version': '2022-06-28',
+            },
           },
-        });
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!verifyRes.ok) {
           const errText = await verifyRes.text();
@@ -1348,13 +2124,17 @@ async function discoverAndValidateMcpProvider(
 
       case 'slack': {
         const sUrl = 'https://slack.com';
-        const testRes = await fetch(`${sUrl}/api/auth.test`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
+        const testRes = await fetchWithValidatedRedirects(
+          `${sUrl}/api/auth.test`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
           },
-        });
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         const testJson: any = await testRes.json().catch(() => null);
         if (!testJson || !testJson.ok) {
@@ -1398,9 +2178,11 @@ async function discoverAndValidateMcpProvider(
 
       case 'gmail': {
         const gUrl = 'https://gmail.googleapis.com';
-        const verifyRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const verifyRes = await fetchWithValidatedRedirects(
+          'https://www.googleapis.com/oauth2/v3/userinfo',
+          { headers: { Authorization: `Bearer ${token}` } },
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!verifyRes.ok) {
           return { success: false, tools: [], endpoint: gUrl, error: 'Invalid Google OAuth access token' };
@@ -1458,9 +2240,11 @@ async function discoverAndValidateMcpProvider(
 
       case 'google_docs': {
         const gdUrl = 'https://docs.googleapis.com';
-        const verifyRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const verifyRes = await fetchWithValidatedRedirects(
+          'https://www.googleapis.com/oauth2/v3/userinfo',
+          { headers: { Authorization: `Bearer ${token}` } },
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!verifyRes.ok) {
           return { success: false, tools: [], endpoint: gdUrl, error: 'Invalid Google OAuth access token' };
@@ -1504,9 +2288,11 @@ async function discoverAndValidateMcpProvider(
 
       case 'google_drive': {
         const gdrUrl = 'https://www.googleapis.com';
-        const verifyRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const verifyRes = await fetchWithValidatedRedirects(
+          'https://www.googleapis.com/oauth2/v3/userinfo',
+          { headers: { Authorization: `Bearer ${token}` } },
+          { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         if (!verifyRes.ok) {
           return { success: false, tools: [], endpoint: gdrUrl, error: 'Invalid Google OAuth access token' };
@@ -1554,8 +2340,103 @@ async function discoverAndValidateMcpProvider(
   }
 }
 
+// Validate GitHub owner/repo path segment (strict single segment, no traversal or slashes) [Commented by: Google AI Studio on 30/11/2026 17:54]
+export function validateGitHubRepoSegment(rawValue: unknown): string | null {
+  if (typeof rawValue !== 'string') return null;
+  const val = rawValue.trim();
+  if (!val || val === '.' || val === '..' || val.length > 100) return null;
+  if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,98}[a-zA-Z0-9])?$/.test(val)) {
+    return null;
+  }
+  return val;
+}
+
+// Validate and safely encode a GitHub repository file path without traversal or query/fragment injection [Commented by: Google AI Studio on 30/11/2026 17:54]
+export function sanitizeGitHubFilePath(rawPath: unknown): string | null {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim().replace(/^\/+/, '');
+  if (!trimmed || trimmed.includes('\\') || /[\u0000-\u001f\u007f?#]/.test(trimmed) || /:\/\//.test(trimmed)) {
+    return null;
+  }
+  if (/%(?:2e|2f|5c)/i.test(trimmed)) {
+    return null;
+  }
+  const segments = trimmed.split('/');
+  const encodedSegments: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded === '.' || decoded === '..' || /[\\/\u0000-\u001f\u007f]/.test(decoded)) {
+      return null;
+    }
+    encodedSegments.push(encodeURIComponent(decoded));
+  }
+  return encodedSegments.join('/');
+}
+
+// Validate and construct canonical Cloudflare REST API URL within https://api.cloudflare.com/client/v4/ [Commented by: Google AI Studio on 30/11/2026 17:54]
+export function buildValidatedCloudflareApiUrl(rawPath: unknown): string | null {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\\') || /[\u0000-\u001f\u007f#]/.test(trimmed)) {
+    return null;
+  }
+  if (/:\/\//.test(trimmed) || trimmed.startsWith('//') || /%(?:2e|2f|5c)/i.test(trimmed)) {
+    return null;
+  }
+
+  const qIndex = trimmed.indexOf('?');
+  const rawPathname = (qIndex >= 0 ? trimmed.slice(0, qIndex) : trimmed).replace(/^\/+/, '');
+  const rawQuery = qIndex >= 0 ? trimmed.slice(qIndex + 1) : '';
+  if (!rawPathname || rawPathname.includes('?') || rawQuery.includes('@')) {
+    return null;
+  }
+
+  const segments = rawPathname.split('/');
+  const encodedSegments: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded === '.' || decoded === '..' || /[\\/\u0000-\u001f\u007f]/.test(decoded)) {
+      return null;
+    }
+    encodedSegments.push(encodeURIComponent(decoded));
+  }
+
+  try {
+    const candidate = new URL(
+      `/client/v4/${encodedSegments.join('/')}${rawQuery ? `?${rawQuery}` : ''}`,
+      'https://api.cloudflare.com'
+    );
+    if (
+      candidate.origin !== 'https://api.cloudflare.com' ||
+      !candidate.pathname.startsWith('/client/v4/') ||
+      candidate.username ||
+      candidate.password
+    ) {
+      return null;
+    }
+    return candidate.toString();
+  } catch {
+    return null;
+  }
+}
+
+const ALLOWED_CLOUDFLARE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const ALLOWED_GITHUB_ISSUE_STATES = new Set(['open', 'closed', 'all']);
+
 // Execute authentic MCP tool calls on the backend with timeout, Streamable HTTP 2026-07-28 JSON-RPC, and error containment [Commented by: Google AI Studio at 22/11/2026 11:51]
-async function executeMcpToolCall(
+export async function executeMcpToolCall(
   providerId: string,
   toolName: string,
   args: Record<string, unknown>,
@@ -1565,11 +2446,12 @@ async function executeMcpToolCall(
   const token = credentials.token || credentials.access_token || credentials.apiKey || credentials.accessToken || '';
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 18000);
+  const proxyRedirectOpts = { validateUrl: validateSafeMcpUrl, allowCrossOrigin: false, credentialed: true };
 
   try {
     const remoteMcpTarget =
       (credentials.resource && validateSafeMcpUrl(credentials.resource) ? credentials.resource : '') ||
-      (endpointUrl && endpointUrl.includes('/mcp') && validateSafeMcpUrl(endpointUrl) ? endpointUrl : '');
+      (endpointUrl && isSafeMcpStreamableEndpoint(endpointUrl) ? endpointUrl : '');
 
     // Use MCP 2026-07-28 Streamable HTTP JSON-RPC (JSON + SSE + session fallback) for remote MCP endpoints [Commented by: Google AI Studio at 22/11/2026 11:51]
     if (remoteMcpTarget && providerId !== 'cloudflare' && providerId !== 'netlify') {
@@ -1595,7 +2477,7 @@ async function executeMcpToolCall(
     switch (providerId) {
       case 'cloudflare': {
         // If an explicit remote MCP server endpoint is configured and active, invoke MCP 2026-07-28 JSON-RPC tools/call
-        if (endpointUrl && endpointUrl.includes('/mcp') && validateSafeMcpUrl(endpointUrl)) {
+        if (endpointUrl && isSafeMcpStreamableEndpoint(endpointUrl)) {
           const mcpRes = await callRemoteMcpJsonRpc(
             endpointUrl,
             token,
@@ -1628,17 +2510,34 @@ async function executeMcpToolCall(
         }
 
         if (toolName === 'execute') {
-          const path = String(args.path || '').replace(/^\//, '');
-          const method = String(args.method || 'GET').toUpperCase();
-          const cfRes = await fetch(`https://api.cloudflare.com/client/v4/${path}`, {
-            method,
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
+          // Enforce validated Cloudflare API method and canonical /client/v4/ path [Commented by: Google AI Studio on 30/11/2026 17:54]
+          const method = String(args.method || 'GET').trim().toUpperCase();
+          if (!ALLOWED_CLOUDFLARE_METHODS.has(method)) {
+            return {
+              content: [{ type: 'text', text: 'Validation error: unsupported HTTP method for Cloudflare API.' }],
+              isError: true,
+            };
+          }
+          const validatedCfUrl = buildValidatedCloudflareApiUrl(args.path);
+          if (!validatedCfUrl) {
+            return {
+              content: [{ type: 'text', text: 'Validation error: invalid or unsafe Cloudflare API path.' }],
+              isError: true,
+            };
+          }
+          const cfRes = await fetchWithValidatedRedirects(
+            validatedCfUrl,
+            {
+              method,
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: args.body && method !== 'GET' ? JSON.stringify(args.body) : undefined,
+              signal: controller.signal,
             },
-            body: args.body ? JSON.stringify(args.body) : undefined,
-            signal: controller.signal,
-          });
+            proxyRedirectOpts
+          );
           const text = await cfRes.text();
           return { content: [{ type: 'text', text }], isError: !cfRes.ok };
         }
@@ -1647,7 +2546,7 @@ async function executeMcpToolCall(
       }
 
       case 'netlify': {
-        if (endpointUrl && endpointUrl.includes('/mcp') && validateSafeMcpUrl(endpointUrl)) {
+        if (endpointUrl && isSafeMcpStreamableEndpoint(endpointUrl)) {
           const mcpRes = await callRemoteMcpJsonRpc(
             endpointUrl,
             token,
@@ -1668,10 +2567,11 @@ async function executeMcpToolCall(
 
         // Netlify REST API tools
         if (toolName === 'list_sites') {
-          const res = await fetch('https://api.netlify.com/api/v1/sites', {
-            headers: { Authorization: `Bearer ${token}` },
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            'https://api.netlify.com/api/v1/sites',
+            { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const data: any = await res.json();
           const clean = Array.isArray(data)
             ? data.map((s) => ({ id: s.id, name: s.name, url: s.ssl_url || s.url, state: s.state }))
@@ -1681,21 +2581,22 @@ async function executeMcpToolCall(
 
         if (toolName === 'get_site') {
           const siteId = String(args.site_id || '');
-          const res = await fetch(`https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}`, {
-            headers: { Authorization: `Bearer ${token}` },
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}`,
+            { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
 
         if (toolName === 'trigger_deploy') {
           const siteId = String(args.site_id || '');
-          const res = await fetch(`https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}/builds`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}/builds`,
+            { method: 'POST', headers: { Authorization: `Bearer ${token}` }, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1704,8 +2605,6 @@ async function executeMcpToolCall(
       }
 
       case 'github': {
-        const owner = String(args.owner || '');
-        const repo = String(args.repo || '');
         const ghHeaders = {
           Authorization: `Bearer ${token}`,
           'User-Agent': 'nanobot-mcp-client',
@@ -1715,10 +2614,11 @@ async function executeMcpToolCall(
 
         if (toolName === 'search_repositories') {
           const q = encodeURIComponent(String(args.query || ''));
-          const res = await fetch(`https://api.github.com/search/repositories?q=${q}&per_page=5`, {
-            headers: ghHeaders,
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.github.com/search/repositories?q=${q}&per_page=5`,
+            { headers: ghHeaders, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const data: any = await res.json();
           const items = (data.items || []).map((r: any) => ({
             full_name: r.full_name,
@@ -1729,13 +2629,31 @@ async function executeMcpToolCall(
           return { content: [{ type: 'text', text: JSON.stringify(items, null, 2) }] };
         }
 
+        // Enforce strict owner/repo segment validation for all repo-scoped GitHub tools [Commented by: Google AI Studio on 30/11/2026 17:54]
+        const owner = validateGitHubRepoSegment(args.owner);
+        const repo = validateGitHubRepoSegment(args.repo);
+        if (!owner || !repo) {
+          return {
+            content: [{ type: 'text', text: 'Validation error: invalid GitHub repository owner or name.' }],
+            isError: true,
+          };
+        }
+
         if (toolName === 'get_file_contents') {
-          const path = String(args.path || '').replace(/^\//, '');
-          const ref = args.ref ? `?ref=${encodeURIComponent(String(args.ref))}` : '';
-          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}${ref}`, {
-            headers: ghHeaders,
-            signal: controller.signal,
-          });
+          const safePath = sanitizeGitHubFilePath(args.path);
+          if (!safePath) {
+            return {
+              content: [{ type: 'text', text: 'Validation error: invalid repository file path.' }],
+              isError: true,
+            };
+          }
+          const targetUrl = new URL(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${safePath}`);
+          if (args.ref) targetUrl.searchParams.set('ref', String(args.ref));
+          const res = await fetchWithValidatedRedirects(
+            targetUrl.toString(),
+            { headers: ghHeaders, signal: controller.signal },
+            proxyRedirectOpts
+          );
           if (!res.ok) {
             const err = await res.text();
             return { content: [{ type: 'text', text: `GitHub error (${res.status}): ${err}` }], isError: true };
@@ -1753,7 +2671,13 @@ async function executeMcpToolCall(
         }
 
         if (toolName === 'create_or_update_file') {
-          const path = String(args.path || '').replace(/^\//, '');
+          const safePath = sanitizeGitHubFilePath(args.path);
+          if (!safePath) {
+            return {
+              content: [{ type: 'text', text: 'Validation error: invalid repository file path.' }],
+              isError: true,
+            };
+          }
           const b64 = btoa(String(args.content || ''));
           const bodyPayload: any = {
             message: String(args.message || 'Update file via nanobot MCP'),
@@ -1762,22 +2686,33 @@ async function executeMcpToolCall(
           if (args.branch) bodyPayload.branch = String(args.branch);
           if (args.sha) bodyPayload.sha = String(args.sha);
 
-          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}`, {
-            method: 'PUT',
-            headers: ghHeaders,
-            body: JSON.stringify(bodyPayload),
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${safePath}`,
+            {
+              method: 'PUT',
+              headers: ghHeaders,
+              body: JSON.stringify(bodyPayload),
+              signal: controller.signal,
+            },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
 
         if (toolName === 'list_issues') {
-          const state = String(args.state || 'open');
-          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues?state=${state}&per_page=10`, {
-            headers: ghHeaders,
-            signal: controller.signal,
-          });
+          const rawState = String(args.state || 'open').trim().toLowerCase();
+          if (!ALLOWED_GITHUB_ISSUE_STATES.has(rawState)) {
+            return {
+              content: [{ type: 'text', text: 'Validation error: invalid GitHub issue state filter.' }],
+              isError: true,
+            };
+          }
+          const res = await fetchWithValidatedRedirects(
+            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=${encodeURIComponent(rawState)}&per_page=10`,
+            { headers: ghHeaders, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const issues: any = await res.json();
           const clean = Array.isArray(issues)
             ? issues.map((iss: any) => ({ number: iss.number, title: iss.title, state: iss.state, url: iss.html_url }))
@@ -1786,23 +2721,31 @@ async function executeMcpToolCall(
         }
 
         if (toolName === 'create_issue') {
-          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues`, {
-            method: 'POST',
-            headers: ghHeaders,
-            body: JSON.stringify({ title: args.title, body: args.body }),
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`,
+            {
+              method: 'POST',
+              headers: ghHeaders,
+              body: JSON.stringify({ title: args.title, body: args.body }),
+              signal: controller.signal,
+            },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
 
         if (toolName === 'create_pull_request') {
-          const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls`, {
-            method: 'POST',
-            headers: ghHeaders,
-            body: JSON.stringify({ title: args.title, head: args.head, base: args.base, body: args.body }),
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
+            {
+              method: 'POST',
+              headers: ghHeaders,
+              body: JSON.stringify({ title: args.title, head: args.head, base: args.base, body: args.body }),
+              signal: controller.signal,
+            },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1819,30 +2762,36 @@ async function executeMcpToolCall(
         };
 
         if (toolName === 'list_projects') {
-          const res = await fetch('https://api.supabase.com/v1/projects', {
-            headers: sbHeaders,
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            'https://api.supabase.com/v1/projects',
+            { headers: sbHeaders, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
 
         if (toolName === 'get_project') {
-          const res = await fetch(`https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}`, {
-            headers: sbHeaders,
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}`,
+            { headers: sbHeaders, signal: controller.signal },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
 
         if (toolName === 'execute_sql') {
-          const res = await fetch(`https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}/database/query`, {
-            method: 'POST',
-            headers: sbHeaders,
-            body: JSON.stringify({ query: args.query }),
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            `https://api.supabase.com/v1/projects/${encodeURIComponent(projectRef)}/database/query`,
+            {
+              method: 'POST',
+              headers: sbHeaders,
+              body: JSON.stringify({ query: args.query }),
+              signal: controller.signal,
+            },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1852,15 +2801,19 @@ async function executeMcpToolCall(
 
       case 'firecrawl': {
         if (toolName === 'scrape_url') {
-          const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
+          const res = await fetchWithValidatedRedirects(
+            'https://api.firecrawl.dev/v1/scrape',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ url: args.url }),
+              signal: controller.signal,
             },
-            body: JSON.stringify({ url: args.url }),
-            signal: controller.signal,
-          });
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1870,12 +2823,16 @@ async function executeMcpToolCall(
 
       case 'tavily': {
         if (toolName === 'search') {
-          const res = await fetch('https://api.tavily.com/search', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ api_key: token, query: args.query, search_depth: args.search_depth || 'basic' }),
-            signal: controller.signal,
-          });
+          const res = await fetchWithValidatedRedirects(
+            'https://api.tavily.com/search',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ api_key: token, query: args.query, search_depth: args.search_depth || 'basic' }),
+              signal: controller.signal,
+            },
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1885,16 +2842,20 @@ async function executeMcpToolCall(
 
       case 'notion': {
         if (toolName === 'search_pages') {
-          const res = await fetch('https://api.notion.com/v1/search', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Notion-Version': '2022-06-28',
-              'Content-Type': 'application/json',
+          const res = await fetchWithValidatedRedirects(
+            'https://api.notion.com/v1/search',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Notion-Version': '2022-06-28',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ query: args.query }),
+              signal: controller.signal,
             },
-            body: JSON.stringify({ query: args.query }),
-            signal: controller.signal,
-          });
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1904,15 +2865,19 @@ async function executeMcpToolCall(
 
       case 'slack': {
         if (toolName === 'post_message') {
-          const res = await fetch('https://slack.com/api/chat.postMessage', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
+          const res = await fetchWithValidatedRedirects(
+            'https://slack.com/api/chat.postMessage',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ channel: args.channel, text: args.text }),
+              signal: controller.signal,
             },
-            body: JSON.stringify({ channel: args.channel, text: args.text }),
-            signal: controller.signal,
-          });
+            proxyRedirectOpts
+          );
           const text = await res.text();
           return { content: [{ type: 'text', text }], isError: !res.ok };
         }
@@ -1988,7 +2953,7 @@ async function authenticateRequest(
 
   try {
     const authEndpoint = `${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`;
-    const res = await fetch(authEndpoint, {
+    const res = await fetchSupabaseNoCrossOriginRedirect(authEndpoint, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2094,7 +3059,7 @@ async function deleteSupabaseTableRowsForUser(
 ): Promise<{ ok: boolean; error?: string }> {
   try {
     const endpoint = `${supabaseUrl}/rest/v1/${tableName}?${filterColumn}=eq.${encodeURIComponent(targetUserId)}`;
-    const res = await fetch(endpoint, {
+    const res = await fetchSupabaseNoCrossOriginRedirect(endpoint, {
       method: 'DELETE',
       headers: {
         apikey: serviceRoleKey,
@@ -2346,12 +3311,21 @@ async function ensureD1Tables(db: D1Database): Promise<void> {
               voice_id TEXT NOT NULL DEFAULT 'random',
               updated_at TEXT NOT NULL
             )
+          `),
+          // 8. openrouter_credit_usage table tracking daily OpenRouter requests with 00:00 UTC rollover [Commented by: Google AI Studio on 30/11/2026 17:27]
+          db.prepare(`
+            CREATE TABLE IF NOT EXISTS openrouter_credit_usage (
+              user_id TEXT PRIMARY KEY,
+              credits_used INTEGER NOT NULL DEFAULT 0,
+              usage_date_utc TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
           `)
         ]);
         d1TablesInitialized = true;
       } catch (err) {
         d1TablesInitialized = false;
-        console.error('D1 table initialization failed; resetting lock for retry:', err);
+        console.error('D1 table initialization failed; resetting lock for retry:', getSafeLogErrorLabel(err));
         throw err;
       } finally {
         d1InitPromise = null;
@@ -2383,9 +3357,14 @@ export default {
 
     const url = new URL(request.url);
     const pathname = url.pathname;
+    const trustedClientIp = getTrustedClientIp(request);
 
     // Public health check and diagnostic endpoint verifying environment variables and D1 binding [Commented by: Google AI Studio on 15/10/2026 09:57 AM]
     if (pathname === '/' || pathname === '/health' || pathname === '/api/health') {
+      const rl = await enforceWorkerRateLimit(env, 'public_discovery', `ip:${trustedClientIp}`);
+      if (!rl.allowed) {
+        return rateLimitErrorResponse(origin, allowedOrigin, rl.retryAfterSeconds);
+      }
       return sendJson(
         {
           status: 'ok',
@@ -2426,6 +3405,10 @@ export default {
 
     // MCP 2026-07-28 Client ID Metadata Document (CIMD) public discovery endpoint [Commented by: Google AI Studio at 22/11/2026 11:48]
     if ((pathname === '/oauth/client-metadata.json' || pathname === '/.well-known/mcp-client.json') && request.method === 'GET') {
+      const rl = await enforceWorkerRateLimit(env, 'public_discovery', `ip:${trustedClientIp}`);
+      if (!rl.allowed) {
+        return rateLimitErrorResponse(origin, allowedOrigin, rl.retryAfterSeconds);
+      }
       const workerOrigin = url.origin;
       return sendJson(
         {
@@ -2443,6 +3426,10 @@ export default {
 
     // MCP 2026-07-28 OAuth 2.1 Authorization Callback (PKCE token exchange + encrypted D1 storage) [Commented by: Google AI Studio at 22/11/2026 11:48]
     if ((pathname === '/api/mcp/oauth/callback' || pathname === '/api/mcp/oauth/callback/') && request.method === 'GET') {
+      const rl = await enforceWorkerRateLimit(env, 'public_oauth_callback', `ip:${trustedClientIp}`);
+      if (!rl.allowed) {
+        return rateLimitErrorResponse(origin, allowedOrigin, rl.retryAfterSeconds);
+      }
       if (!env.DB || typeof env.DB.prepare !== 'function') {
         return new Response('Database unavailable', { status: 500 });
       }
@@ -2458,10 +3445,7 @@ export default {
         const nonce = base64UrlEncode(nonceBytes);
         const safeMsg = escapeHtmlSafe(message);
         const safeProvider = escapeHtmlSafe(providerId);
-        const targetOrigin =
-          returnOrigin && (returnOrigin.startsWith('https://') || returnOrigin.startsWith('http://localhost'))
-            ? returnOrigin
-            : '*';
+        const safeTargetOrigin = sanitizeReturnOrigin(returnOrigin, allowedOrigin, url.origin);
         const payloadJson = JSON.stringify({
           type: 'MCP_OAUTH_COMPLETE',
           success: ok,
@@ -2481,8 +3465,9 @@ export default {
   </div>
   <script nonce="${nonce}">
     try {
-      if (window.opener) {
-        window.opener.postMessage(${payloadJson}, ${JSON.stringify(targetOrigin)});
+      var targetOrigin = ${JSON.stringify(safeTargetOrigin)};
+      if (window.opener && targetOrigin) {
+        window.opener.postMessage(${payloadJson}, targetOrigin);
         setTimeout(function () { window.close(); }, 600);
       }
     } catch (e) {}
@@ -2511,7 +3496,7 @@ export default {
         await env.DB.prepare(`DELETE FROM mcp_oauth_states WHERE expires_at < ?`).bind(new Date().toISOString()).run().catch(() => {});
 
         if (!state || !validateSafeId(state)) {
-          return renderCallbackHtml(false, oauthErrorDesc || oauthError || 'Invalid or missing OAuth state parameter.', '', '*');
+          return renderCallbackHtml(false, oauthErrorDesc || oauthError || 'Invalid or missing OAuth state parameter.', '', '');
         }
 
         const tx = await env.DB.prepare(
@@ -2539,7 +3524,7 @@ export default {
         await env.DB.prepare(`DELETE FROM mcp_oauth_states WHERE state = ?`).bind(state).run().catch(() => {});
 
         if (!tx) {
-          return renderCallbackHtml(false, 'OAuth session expired or already used. Please try installing the plugin again.', '', '*');
+          return renderCallbackHtml(false, 'OAuth session expired or already used. Please try installing the plugin again.', '', '');
         }
 
         if (oauthError) {
@@ -2585,11 +3570,15 @@ export default {
           tokenHeaders.Authorization = `Basic ${btoa(`${tx.client_id}:${tx.client_secret}`)}`;
         }
 
-        const tokenRes = await fetch(tx.token_endpoint, {
-          method: 'POST',
-          headers: tokenHeaders,
-          body: form.toString(),
-        });
+        const tokenRes = await fetchWithValidatedRedirects(
+          tx.token_endpoint,
+          {
+            method: 'POST',
+            headers: tokenHeaders,
+            body: form.toString(),
+          },
+          { validateUrl: validateSafePublicHttpsUrl, allowCrossOrigin: false, credentialed: true }
+        );
 
         const tokenData: any = await tokenRes.json().catch(() => null);
         if (!tokenRes.ok || !tokenData) {
@@ -2658,16 +3647,21 @@ export default {
           tx.return_origin,
           toolsToCache.length
         );
-      } catch (err: unknown) {
-        const e = err as Error;
-        return renderCallbackHtml(false, `Authorization error: ${e.message}`, '', '*');
+      } catch {
+        // Avoid passing raw exception messages or wildcard returnOrigin in error HTML [Commented by: Google AI Studio on 30/11/2026 17:54]
+        return renderCallbackHtml(false, 'Authorization callback processing failed.', '', '');
       }
     }
 
 
-    // Public read-only share retrieval endpoint with 30-day retention and X-Robots-Tag anti-scraper headers [Commented by: Google AI Studio at 24/11/2026 17:13]
+    // Public read-only share retrieval endpoint with 30-day retention, IP rate limiting, and X-Robots-Tag anti-scraper headers [Commented by: Google AI Studio on 04/12/2026 16:30]
     const publicShareMatch = pathname.match(/^\/api\/public\/shares\/([^/]+)$/);
     if (publicShareMatch && request.method === 'GET') {
+      const rl = await enforceWorkerRateLimit(env, 'public_share_read', `ip:${trustedClientIp}`);
+      if (!rl.allowed) {
+        return rateLimitErrorResponse(origin, allowedOrigin, rl.retryAfterSeconds);
+      }
+
       if (!env.DB || typeof env.DB.prepare !== 'function') {
         return sendError('D1 database binding "DB" is not available on Cloudflare Worker', 500);
       }
@@ -2691,7 +3685,8 @@ export default {
         try {
           await ensureD1Tables(env.DB);
         } catch (d1InitErr) {
-          return sendError('Database initialization unavailable; please retry request: ' + (d1InitErr as Error).message, 503);
+          console.error('D1 public share init notice:', getSafeLogErrorLabel(d1InitErr));
+          return sendError('Database initialization unavailable; please retry request.', 503);
         }
 
         // Enforce 30-day retention cleanup using UTC julian comparison so valid non-expired rows are never deleted [Commented by: Google AI Studio at 24/11/2026 22:57]
@@ -2756,13 +3751,18 @@ export default {
           { status: 200, headers }
         );
       } catch (err: unknown) {
-        const error = err as Error;
-        return sendError(`Failed to retrieve shared chat: ${error.message}`, 500);
+        console.error('Public share retrieval error:', getSafeLogErrorLabel(err));
+        return sendError('Failed to retrieve shared chat.', 500);
       }
     }
 
-    // All endpoints under /api/* (except health and public shares) require authenticated Supabase Bearer token
+    // All endpoints under /api/* (except health and public shares) require pre-auth IP burst shield + authenticated Supabase Bearer token [Commented by: Google AI Studio on 04/12/2026 16:30]
     if (pathname.startsWith('/api/')) {
+      const preAuthRl = await enforceWorkerRateLimit(env, 'api_ip_burst', `ip:${trustedClientIp}`);
+      if (!preAuthRl.allowed) {
+        return rateLimitErrorResponse(origin, allowedOrigin, preAuthRl.retryAfterSeconds);
+      }
+
       if (!env.DB || typeof env.DB.prepare !== 'function') {
         return sendError('D1 database binding "DB" is not available on Cloudflare Worker', 500);
       }
@@ -2796,7 +3796,7 @@ export default {
         if (candidateId && env.SUPABASE_SERVICE_ROLE_KEY && env.SUPABASE_URL) {
           try {
             const adminCheckEndpoint = `${env.SUPABASE_URL.replace(/\/$/, '')}/auth/v1/admin/users/${candidateId}`;
-            const checkRes = await fetch(adminCheckEndpoint, {
+            const checkRes = await fetchSupabaseNoCrossOriginRedirect(adminCheckEndpoint, {
               method: 'GET',
               headers: {
                 apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -2818,11 +3818,26 @@ export default {
         return sendError(authError || 'Unauthorized', 401);
       }
 
+      // Enforce per-user rate limit keyed strictly by verifiedUserId so callers cannot bypass via headers/shareIds [Commented by: Google AI Studio on 04/12/2026 16:30]
+      const userRateTier: WorkerRateLimitTier =
+        pathname === '/api/shares' || pathname.startsWith('/api/shares/')
+          ? 'share_write'
+          : pathname === '/api/account' || pathname === '/api/admin' || pathname.startsWith('/api/admin/') || pathname === '/api/auth/migrate-internal-email'
+            ? 'account_admin_sensitive'
+            : pathname.startsWith('/api/mcp/') && request.method !== 'GET'
+              ? 'mcp_write'
+              : 'user_api_standard';
+      const userRl = await enforceWorkerRateLimit(env, userRateTier, `user:${verifiedUserId}`);
+      if (!userRl.allowed) {
+        return rateLimitErrorResponse(origin, allowedOrigin, userRl.retryAfterSeconds);
+      }
+
       // Ensure D1 database tables and indexes exist before handling any database queries [Commented by: Google AI Studio on 04/11/2026 05:38 PM]
       try {
         await ensureD1Tables(env.DB);
       } catch (d1InitErr) {
-        return sendError('Database initialization unavailable; please retry request: ' + (d1InitErr as Error).message, 503);
+        console.error('D1 authenticated init notice:', getSafeLogErrorLabel(d1InitErr));
+        return sendError('Database initialization unavailable; please retry request.', 503);
       }
 
       try {
@@ -2860,10 +3875,11 @@ export default {
               env.DB.prepare(`DELETE FROM shared_chats WHERE user_id = ?`).bind(verifiedUserId),
               env.DB.prepare(`DELETE FROM mcp_oauth_states WHERE user_id = ?`).bind(verifiedUserId),
               env.DB.prepare(`DELETE FROM user_preferences WHERE user_id = ?`).bind(verifiedUserId),
+              env.DB.prepare(`DELETE FROM openrouter_credit_usage WHERE user_id = ?`).bind(verifiedUserId),
             ]);
             stages.d1_purged = true;
           } catch (d1Err) {
-            console.warn('Account deletion stage notice: D1 cleanup error:', d1Err);
+            console.warn('Account deletion stage notice: D1 cleanup error:', getSafeLogErrorLabel(d1Err));
             return jsonResponse(
               {
                 success: false,
@@ -2896,7 +3912,7 @@ export default {
                 table.allowMissing
               );
               if (!tableRes.ok) {
-                console.warn('Account deletion stage notice: Supabase child cleanup error:', tableRes.error);
+                console.warn(`Account deletion stage notice: Supabase cleanup failed for table ${table.name}.`);
                 return jsonResponse(
                   {
                     success: false,
@@ -2918,7 +3934,7 @@ export default {
           } else if (supabaseUrl) {
             const adminEndpoint = `${supabaseUrl}/auth/v1/admin/users/${verifiedUserId}`;
             try {
-              const adminRes = await fetch(adminEndpoint, {
+              const adminRes = await fetchSupabaseNoCrossOriginRedirect(adminEndpoint, {
                 method: 'DELETE',
                 headers: {
                   apikey: serviceRoleKey,
@@ -2972,7 +3988,7 @@ export default {
               true
             );
             if (!profileDelRes.ok) {
-              console.warn('Account deletion stage notice: Supabase profile cleanup error:', profileDelRes.error);
+              console.warn('Account deletion stage notice: Supabase profile cleanup failed.');
               return jsonResponse(
                 {
                   success: false,
@@ -3067,7 +4083,7 @@ export default {
 
             for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
               const rangeHeader = `${offset}-${offset + PAGE_SIZE - 1}`;
-              const profileRes = await fetch(
+              const profileRes = await fetchSupabaseNoCrossOriginRedirect(
                 `${supabaseUrl}/rest/v1/user_profiles?select=id,username,created_at&order=created_at.desc`,
                 {
                   method: 'GET',
@@ -3126,7 +4142,7 @@ export default {
             const authStatusMap = new Map<string, AdminAccountStatus>();
             try {
               for (let authPage = 1; authPage <= MAX_PAGES; authPage++) {
-                const authRes = await fetch(
+                const authRes = await fetchSupabaseNoCrossOriginRedirect(
                   `${supabaseUrl}/auth/v1/admin/users?page=${authPage}&per_page=${PAGE_SIZE}`,
                   {
                     method: 'GET',
@@ -3184,7 +4200,7 @@ export default {
                 }
               }
             } catch (authStatusErr) {
-              console.warn('Admin user status enrichment unavailable:', authStatusErr);
+              console.warn('Admin user status enrichment unavailable:', getSafeLogErrorLabel(authStatusErr));
             }
 
             const sanitizedUsers = collectedProfiles.map((profile) => ({
@@ -3236,7 +4252,7 @@ export default {
             let authExists = false;
 
             try {
-              const profileLookupRes = await fetch(
+              const profileLookupRes = await fetchSupabaseNoCrossOriginRedirect(
                 `${supabaseUrl}/rest/v1/user_profiles?select=id,username&id=eq.${encodeURIComponent(targetUserId)}&limit=1`,
                 {
                   method: 'GET',
@@ -3261,18 +4277,21 @@ export default {
                     : null;
               }
             } catch (lookupErr) {
-              console.error('Admin delete profile verification network error:', lookupErr);
+              console.error('Admin delete profile verification network error:', getSafeLogErrorLabel(lookupErr));
               return sendError('Network error verifying target user profile.', 502);
             }
 
             try {
-              const authLookupRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${targetUserId}`, {
-                method: 'GET',
-                headers: {
-                  apikey: serviceRoleKey,
-                  Authorization: `Bearer ${serviceRoleKey}`,
-                },
-              });
+              const authLookupRes = await fetchSupabaseNoCrossOriginRedirect(
+                `${supabaseUrl}/auth/v1/admin/users/${targetUserId}`,
+                {
+                  method: 'GET',
+                  headers: {
+                    apikey: serviceRoleKey,
+                    Authorization: `Bearer ${serviceRoleKey}`,
+                  },
+                }
+              );
               if (authLookupRes.ok) {
                 authExists = true;
               } else if (authLookupRes.status === 404) {
@@ -3284,7 +4303,7 @@ export default {
                 );
               }
             } catch (authLookupErr) {
-              console.error('Admin delete auth verification network error:', authLookupErr);
+              console.error('Admin delete auth verification network error:', getSafeLogErrorLabel(authLookupErr));
               return sendError('Network error verifying target auth identity.', 502);
             }
 
@@ -3308,10 +4327,11 @@ export default {
                 env.DB.prepare(`DELETE FROM shared_chats WHERE user_id = ?`).bind(targetUserId),
                 env.DB.prepare(`DELETE FROM mcp_oauth_states WHERE user_id = ?`).bind(targetUserId),
                 env.DB.prepare(`DELETE FROM user_preferences WHERE user_id = ?`).bind(targetUserId),
+                env.DB.prepare(`DELETE FROM openrouter_credit_usage WHERE user_id = ?`).bind(targetUserId),
               ]);
               stages.d1_purged = true;
             } catch (d1Err) {
-              console.error('Admin account deletion stage failure (D1 purge):', d1Err);
+              console.error('Admin account deletion stage failure (D1 purge):', getSafeLogErrorLabel(d1Err));
               return sendAdminJson(
                 {
                   success: false,
@@ -3342,7 +4362,7 @@ export default {
                 table.allowMissing
               );
               if (!tableRes.ok) {
-                console.error('Admin account deletion stage failure (Supabase child table purge):', tableRes.error);
+                console.error(`Admin account deletion stage failure (Supabase table purge: ${table.name}).`);
                 return sendAdminJson(
                   {
                     success: false,
@@ -3361,14 +4381,17 @@ export default {
               stages.auth_identity_deleted = true;
             } else {
               try {
-                const adminDelRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${targetUserId}`, {
-                  method: 'DELETE',
-                  headers: {
-                    apikey: serviceRoleKey,
-                    Authorization: `Bearer ${serviceRoleKey}`,
-                    'Content-Type': 'application/json',
-                  },
-                });
+                const adminDelRes = await fetchSupabaseNoCrossOriginRedirect(
+                  `${supabaseUrl}/auth/v1/admin/users/${targetUserId}`,
+                  {
+                    method: 'DELETE',
+                    headers: {
+                      apikey: serviceRoleKey,
+                      Authorization: `Bearer ${serviceRoleKey}`,
+                      'Content-Type': 'application/json',
+                    },
+                  }
+                );
                 if (adminDelRes.ok || adminDelRes.status === 404) {
                   stages.auth_identity_deleted = true;
                 } else {
@@ -3386,7 +4409,7 @@ export default {
                   );
                 }
               } catch (authDelErr) {
-                console.error('Admin account deletion network failure (Supabase Auth Admin API):', authDelErr);
+                console.error('Admin account deletion network failure (Supabase Auth Admin API):', getSafeLogErrorLabel(authDelErr));
                 return sendAdminJson(
                   {
                     success: false,
@@ -3410,7 +4433,7 @@ export default {
               true
             );
             if (!profileDelRes.ok) {
-              console.error('Admin account deletion stage failure (Supabase profile purge):', profileDelRes.error);
+              console.error('Admin account deletion stage failure (Supabase profile purge).');
               return sendAdminJson(
                 {
                   success: false,
@@ -3466,13 +4489,16 @@ export default {
 
           let currentEmail = (verifiedUserEmail || '').trim().toLowerCase();
           if (!currentEmail) {
-            const adminLookupRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${verifiedUserId}`, {
-              method: 'GET',
-              headers: {
-                apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-                Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-              },
-            });
+            const adminLookupRes = await fetchSupabaseNoCrossOriginRedirect(
+              `${supabaseUrl}/auth/v1/admin/users/${verifiedUserId}`,
+              {
+                method: 'GET',
+                headers: {
+                  apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+                  Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+                },
+              }
+            );
             if (adminLookupRes.ok) {
               const adminUser = (await adminLookupRes.json()) as { email?: string };
               currentEmail = (adminUser?.email || '').trim().toLowerCase();
@@ -3497,18 +4523,21 @@ export default {
 
           for (let attempt = 0; attempt < 5; attempt++) {
             const candidateEmail = generateRandomInternalEmail();
-            const updateRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${verifiedUserId}`, {
-              method: 'PUT',
-              headers: {
-                apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-                Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                email: candidateEmail,
-                email_confirm: true,
-              }),
-            });
+            const updateRes = await fetchSupabaseNoCrossOriginRedirect(
+              `${supabaseUrl}/auth/v1/admin/users/${verifiedUserId}`,
+              {
+                method: 'PUT',
+                headers: {
+                  apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+                  Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  email: candidateEmail,
+                  email_confirm: true,
+                }),
+              }
+            );
 
             if (updateRes.ok) {
               migrated = true;
@@ -3535,7 +4564,7 @@ export default {
 
           // Keep public.user_profiles.auth_email synchronized with auth.users.email
           try {
-            const profileSyncRes = await fetch(
+            const profileSyncRes = await fetchSupabaseNoCrossOriginRedirect(
               `${supabaseUrl}/rest/v1/user_profiles?id=eq.${encodeURIComponent(verifiedUserId || '')}`,
               {
                 method: 'PATCH',
@@ -3576,7 +4605,7 @@ export default {
               `DELETE FROM conversations WHERE user_id = ? AND updated_at < ?`
             ).bind(verifiedUserId, thirtyDaysAgoIso).run();
           } catch (purgeErr) {
-            console.warn('30-day auto-purge notice:', purgeErr);
+            console.warn('30-day auto-purge notice:', getSafeLogErrorLabel(purgeErr));
           }
 
           const { results } = await env.DB.prepare(
@@ -3612,12 +4641,16 @@ export default {
 
         // POST /api/mcp/oauth/start -> Initiate MCP 2026-07-28 OAuth 2.1 + PKCE authorization flow on the backend [Commented by: Google AI Studio at 22/11/2026 11:48]
         if (pathname === '/api/mcp/oauth/start' && request.method === 'POST') {
-          const body: any = await request.json().catch(() => null);
-          if (!body || typeof body !== 'object' || !body.providerId) {
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
+          }
+          const body = parsedBody.data;
+          if (!body.providerId || typeof body.providerId !== 'string') {
             return sendError('Invalid payload: providerId is required', 400);
           }
 
-          const providerId = String(body.providerId).toLowerCase().trim();
+          const providerId = body.providerId.toLowerCase().trim();
           if (!validateSafeId(providerId)) {
             return sendError('Invalid provider identifier', 400);
           }
@@ -3626,12 +4659,25 @@ export default {
             return sendError('Worker runtime configuration missing: MCP_ENCRYPTION_SECRET must be configured as a Cloudflare Worker secret.', 500);
           }
 
-          const returnOrigin = typeof body.returnOrigin === 'string' && body.returnOrigin.trim()
-            ? body.returnOrigin.trim()
-            : origin || url.origin;
+          // Strictly validate returnOrigin against configured CORS allowlist or loopback/same-origin fallback [Commented by: Google AI Studio on 30/11/2026 17:54]
+          const returnOrigin =
+            sanitizeReturnOrigin(
+              typeof body.returnOrigin === 'string' ? body.returnOrigin : null,
+              allowedOrigin,
+              url.origin
+            ) ||
+            sanitizeReturnOrigin(origin, allowedOrigin, url.origin) ||
+            url.origin;
 
           const oauthPlan = await discoverAndPrepareMcpOAuth(providerId, url.origin, env);
-          if (!oauthPlan.available || !oauthPlan.authorizationEndpoint || !oauthPlan.tokenEndpoint || !oauthPlan.clientId) {
+          if (
+            !oauthPlan.available ||
+            !oauthPlan.authorizationEndpoint ||
+            !oauthPlan.tokenEndpoint ||
+            !oauthPlan.clientId ||
+            !validateSafePublicHttpsUrl(oauthPlan.authorizationEndpoint) ||
+            !validateSafePublicHttpsUrl(oauthPlan.tokenEndpoint)
+          ) {
             return sendJson(
               {
                 success: false,
@@ -3730,20 +4776,35 @@ export default {
 
         // POST /api/mcp/connect -> Live credential verification, dynamic tool discovery, and encrypted persistence [Commented by: Google AI Studio on 31/10/2026 11:05 AM]
         if (pathname === '/api/mcp/connect' && request.method === 'POST') {
-          const body: any = await request.json().catch(() => null);
-          if (!body || typeof body !== 'object' || !body.providerId || !body.credentials) {
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
+          }
+          const body = parsedBody.data;
+          if (
+            typeof body.providerId !== 'string' ||
+            !body.providerId.trim() ||
+            !body.credentials ||
+            typeof body.credentials !== 'object' ||
+            Array.isArray(body.credentials)
+          ) {
             return sendError('Invalid payload: providerId and credentials object are required', 400);
           }
 
-          const providerId = String(body.providerId).toLowerCase().trim();
+          const providerId = body.providerId.toLowerCase().trim();
           if (!validateSafeId(providerId)) {
             return sendError('Invalid provider identifier', 400);
           }
 
-          const authType = String(body.authType || 'api_key').toLowerCase();
+          const authType = typeof body.authType === 'string' && body.authType.trim() ? body.authType.trim().slice(0, 32).toLowerCase() : 'api_key';
           // Strictly lock connection endpoint to verified canonical provider endpoint from application config
           const canonicalEndpoint = CANONICAL_PROVIDER_ENDPOINTS[providerId] || '';
-          const credentials = typeof body.credentials === 'object' ? body.credentials : {};
+          const credentials: Record<string, string> = {};
+          for (const [k, v] of Object.entries(body.credentials as Record<string, unknown>)) {
+            if (typeof k === 'string' && typeof v === 'string') {
+              credentials[k] = v;
+            }
+          }
 
           // Dynamic tool discovery and live connection verification using canonical trusted endpoint
           const discovery = await discoverAndValidateMcpProvider(providerId, credentials, canonicalEndpoint);
@@ -3804,14 +4865,31 @@ export default {
 
         // POST /api/mcp/call -> Authenticated execution of a tool on a connected MCP server [Commented by: Google AI Studio on 31/10/2026 11:05 AM]
         if (pathname === '/api/mcp/call' && request.method === 'POST') {
-          const body: any = await request.json().catch(() => null);
-          if (!body || typeof body !== 'object' || !body.providerId || !body.toolName) {
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
+          }
+          const body = parsedBody.data;
+          if (typeof body.providerId !== 'string' || !body.providerId.trim() || typeof body.toolName !== 'string' || !body.toolName.trim()) {
             return sendError('Invalid payload: providerId and toolName are required', 400);
           }
 
-          const providerId = String(body.providerId).toLowerCase().trim();
-          const toolName = String(body.toolName).trim();
-          const args = typeof body.arguments === 'object' && body.arguments !== null ? body.arguments : {};
+          const providerId = body.providerId.toLowerCase().trim();
+          const toolName = body.toolName.trim();
+          if (!validateSafeId(providerId) || !validateSafeToolName(toolName)) {
+            return sendError('Invalid providerId or toolName format', 400);
+          }
+          if (
+            body.arguments !== undefined &&
+            body.arguments !== null &&
+            (typeof body.arguments !== 'object' || Array.isArray(body.arguments))
+          ) {
+            return sendError('Invalid payload: arguments must be a JSON object', 400);
+          }
+          const args =
+            typeof body.arguments === 'object' && body.arguments !== null && !Array.isArray(body.arguments)
+              ? (body.arguments as Record<string, unknown>)
+              : {};
 
           const connection = await env.DB.prepare(
             `SELECT id, encrypted_credentials, endpoint_url, status
@@ -3844,7 +4922,7 @@ export default {
 
           const targetEndpoint =
             (credentials.resource && validateSafeMcpUrl(credentials.resource) ? credentials.resource : '') ||
-            (connection.endpoint_url && connection.endpoint_url.includes('/mcp') && validateSafeMcpUrl(connection.endpoint_url) ? connection.endpoint_url : '') ||
+            (connection.endpoint_url && isSafeMcpStreamableEndpoint(connection.endpoint_url) ? connection.endpoint_url : '') ||
             CANONICAL_PROVIDER_ENDPOINTS[providerId] ||
             connection.endpoint_url;
           let result = await executeMcpToolCall(
@@ -3874,12 +4952,16 @@ export default {
 
         // POST /api/mcp/test -> Live connection and capability discovery verification [Commented by: Google AI Studio on 31/10/2026 11:05 AM]
         if (pathname === '/api/mcp/test' && request.method === 'POST') {
-          const body: any = await request.json().catch(() => null);
-          if (!body || typeof body !== 'object' || !body.providerId) {
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
+          }
+          const body = parsedBody.data;
+          if (typeof body.providerId !== 'string' || !body.providerId.trim()) {
             return sendError('Invalid payload: providerId is required', 400);
           }
 
-          const providerId = String(body.providerId).toLowerCase().trim();
+          const providerId = body.providerId.toLowerCase().trim();
           if (!validateSafeId(providerId)) {
             return sendError('Invalid provider identifier', 400);
           }
@@ -3942,7 +5024,7 @@ export default {
 
           const canonicalEndpoint =
             (credentials.resource && validateSafeMcpUrl(credentials.resource) ? credentials.resource : '') ||
-            (connection.endpoint_url && connection.endpoint_url.includes('/mcp') && validateSafeMcpUrl(connection.endpoint_url) ? connection.endpoint_url : '') ||
+            (connection.endpoint_url && isSafeMcpStreamableEndpoint(connection.endpoint_url) ? connection.endpoint_url : '') ||
             CANONICAL_PROVIDER_ENDPOINTS[providerId] ||
             connection.endpoint_url;
           let discovery = await discoverAndValidateMcpProvider(providerId, credentials, canonicalEndpoint);
@@ -4026,14 +5108,22 @@ export default {
           let providerId = '';
           const match = pathname.match(/^\/api\/mcp\/connections\/([^/]+)$/);
           if (match) {
-            providerId = decodeURIComponent(match[1]);
+            try {
+              providerId = decodeURIComponent(match[1]).toLowerCase().trim();
+            } catch {
+              return sendError('Invalid provider identifier', 400);
+            }
           } else {
-            const body: any = await request.json().catch(() => null);
-            providerId = body?.providerId || '';
+            const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+            if (!parsedBody.ok) {
+              return sendError(parsedBody.error, parsedBody.status);
+            }
+            const body = parsedBody.data;
+            providerId = typeof body.providerId === 'string' ? body.providerId.toLowerCase().trim() : '';
           }
 
-          if (!providerId) {
-            return sendError('Provider ID is required to disconnect', 400);
+          if (!providerId || !validateSafeId(providerId)) {
+            return sendError('Valid Provider ID is required to disconnect', 400);
           }
 
           await env.DB.prepare(
@@ -4046,19 +5136,40 @@ export default {
         }
 
 
-        // Authenticated creation/update of a public 30-day shareable chat snapshot stored in D1 with strict owner-only updates and field sanitization [Commented by: Google AI Studio at 24/11/2026 22:57]
+        // Authenticated creation/update of a public 30-day shareable chat snapshot stored in D1 with pre-parse size limits, ownership guard, and field validation [Commented by: Google AI Studio on 04/12/2026 16:30]
         if (pathname === '/api/shares' && request.method === 'POST') {
-          const body: any = await request.json().catch(() => null);
-          if (!body || typeof body !== 'object') {
-            return sendError('Invalid share payload: JSON object is required', 400);
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.SHARE_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
+          }
+          const body = parsedBody.data;
+
+          if (body.title !== undefined && body.title !== null) {
+            if (typeof body.title !== 'string') {
+              return sendError('Invalid share payload: title must be a string', 400);
+            }
+            if (body.title.trim().length > WORKER_BODY_LIMITS.MAX_SHARE_TITLE_CHARS) {
+              return sendError(`Invalid share payload: title exceeds maximum length of ${WORKER_BODY_LIMITS.MAX_SHARE_TITLE_CHARS} characters`, 400);
+            }
           }
 
-          const hasEncryptedPayload = Boolean(body.encrypted_payload && typeof body.encrypted_payload === 'object');
+          const hasEncryptedPayload = body.encrypted_payload !== undefined && body.encrypted_payload !== null;
+          let validatedEncryptedPayload: Record<string, string | number | boolean> | undefined = undefined;
           let sanitizedMessagesToStore: ReturnType<typeof sanitizeSharedMessagesForStorage>['messages'] = [];
-          if (!hasEncryptedPayload) {
+
+          if (hasEncryptedPayload) {
+            const encCheck = validateEncryptedSharePayload(body.encrypted_payload);
+            if (!encCheck.valid || !encCheck.payload) {
+              return sendError(encCheck.error || 'Invalid encrypted share payload', 400);
+            }
+            validatedEncryptedPayload = encCheck.payload;
+          } else {
             const sanitizedWrite = sanitizeSharedMessagesForStorage(body.messages);
             if (!sanitizedWrite.valid) {
-              return sendError('Invalid share payload: a non-empty messages array with valid role and string content is required', 400);
+              return sendError(
+                sanitizedWrite.error || 'Invalid share payload: a non-empty messages array with valid role and string content is required',
+                400
+              );
             }
             sanitizedMessagesToStore = sanitizedWrite.messages;
           }
@@ -4078,7 +5189,8 @@ export default {
           try {
             await ensureD1Tables(env.DB);
           } catch (d1InitErr) {
-            return sendError('Database initialization unavailable; please retry request: ' + (d1InitErr as Error).message, 503);
+            console.error('D1 share write init notice:', getSafeLogErrorLabel(d1InitErr));
+            return sendError('Database initialization unavailable; please retry request.', 503);
           }
 
           // Enforce strict ownership verification before updating an existing shareId
@@ -4098,7 +5210,7 @@ export default {
             }
           }
 
-          const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 160) : 'Shared Noodle';
+          const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 160) : 'Shared Chat';
           const now = Date.now();
           const nowIso = new Date(now).toISOString();
           const expiresIso = new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -4106,7 +5218,7 @@ export default {
           const messagesJson = hasEncryptedPayload
             ? JSON.stringify({
                 is_encrypted: true,
-                encrypted_payload: body.encrypted_payload,
+                encrypted_payload: validatedEncryptedPayload,
               })
             : JSON.stringify(sanitizedMessagesToStore);
 
@@ -4160,7 +5272,8 @@ export default {
           try {
             await ensureD1Tables(env.DB);
           } catch (d1InitErr) {
-            return sendError('Database initialization unavailable; please retry request: ' + (d1InitErr as Error).message, 503);
+            console.error('D1 share revoke init notice:', getSafeLogErrorLabel(d1InitErr));
+            return sendError('Database initialization unavailable; please retry request.', 503);
           }
 
           const existingShare = await env.DB.prepare(
@@ -4170,7 +5283,7 @@ export default {
             .first<{ id: string; user_id: string }>();
 
           if (!existingShare) {
-            return sendError('Shared noodle does not exist or has already been revoked.', 404);
+            return sendError('Shared chat does not exist or has already been revoked.', 404);
           }
 
           if (existingShare.user_id !== verifiedUserId) {
@@ -4197,7 +5310,7 @@ export default {
             if (postCheck && postCheck.user_id !== verifiedUserId) {
               return sendError('Forbidden: you do not have permission to revoke another user\'s share.', 403);
             }
-            return sendError('Shared noodle does not exist or has already been revoked.', 404);
+            return sendError('Shared chat does not exist or has already been revoked.', 404);
           }
 
           return sendJson(
@@ -4213,13 +5326,17 @@ export default {
 
         // 2. POST /api/conversations -> Create or upsert a conversation record
         if (pathname === '/api/conversations' && request.method === 'POST') {
-          const body: any = await request.json().catch(() => null);
-          if (!body || typeof body !== 'object') {
-            return sendError('Invalid JSON payload', 400);
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
           }
+          const body = parsedBody.data;
 
           const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
-          const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'New Chat';
+          if (!validateSafeId(id)) {
+            return sendError('Invalid conversation ID', 400);
+          }
+          const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 160) : 'New Chat';
           const pinned = body.pinned ? 1 : 0;
           const nowIso = new Date().toISOString();
           const createdAt = typeof body.created_at === 'string' ? body.created_at : nowIso;
@@ -4267,8 +5384,17 @@ export default {
         // /api/conversations/:id/outputs/:fileId
         const outputMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/outputs(?:\/([^/]+))?$/);
         if (outputMatch) {
-          const conversationId = decodeURIComponent(outputMatch[1]);
-          const targetFileId = outputMatch[2] ? decodeURIComponent(outputMatch[2]) : null;
+          let conversationId = '';
+          let targetFileId: string | null = null;
+          try {
+            conversationId = decodeURIComponent(outputMatch[1]).trim();
+            targetFileId = outputMatch[2] ? decodeURIComponent(outputMatch[2]).trim() : null;
+          } catch {
+            return sendError('Invalid conversation or file identifier', 400);
+          }
+          if (!validateSafeId(conversationId) || (targetFileId !== null && !validateSafeId(targetFileId))) {
+            return sendError('Invalid conversation or file identifier', 400);
+          }
 
           // Ensure user owns this conversation
           const conv = await env.DB.prepare(
@@ -4311,10 +5437,11 @@ export default {
           // POST /api/conversations/:id/outputs -> Save or update an AI-generated output (e.g. extracted text or script results)
           // Enforced payload size safety checks and parameterized storage of AI output only [Commented by: Google AI Studio on 15/10/2026 09:57 AM]
           if (request.method === 'POST') {
-            const body: any = await request.json().catch(() => null);
-            if (!body || typeof body !== 'object') {
-              return sendError('Invalid output payload', 400);
+            const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.CONVERSATION_JSON_BYTES);
+            if (!parsedBody.ok) {
+              return sendError(parsedBody.error, parsedBody.status);
             }
+            const body = parsedBody.data as Record<string, any>;
 
             const sourceFileId = typeof body.source_file_id === 'string' && body.source_file_id.trim()
               ? body.source_file_id.trim()
@@ -4382,7 +5509,15 @@ export default {
         // Match conversation routes: /api/conversations/:id and /api/conversations/:id/messages
         const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)(\/messages)?$/);
         if (convMatch) {
-          const conversationId = decodeURIComponent(convMatch[1]);
+          let conversationId = '';
+          try {
+            conversationId = decodeURIComponent(convMatch[1]).trim();
+          } catch {
+            return sendError('Invalid conversation identifier', 400);
+          }
+          if (!validateSafeId(conversationId)) {
+            return sendError('Invalid conversation identifier', 400);
+          }
           const isMessagesRoute = Boolean(convMatch[2]);
 
           if (isMessagesRoute) {
@@ -4423,10 +5558,11 @@ export default {
 
             // 5. POST /api/conversations/:id/messages -> Append a single message or batch save messages
             if (request.method === 'POST') {
-              const body: any = await request.json().catch(() => null);
-              if (!body || typeof body !== 'object') {
-                return sendError('Invalid message payload', 400);
+              const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.CONVERSATION_JSON_BYTES);
+              if (!parsedBody.ok) {
+                return sendError(parsedBody.error, parsedBody.status);
               }
+              const body = parsedBody.data as Record<string, any>;
 
               // Auto-ensure conversation exists for this user
               const conv = await env.DB.prepare(
@@ -4539,10 +5675,11 @@ export default {
           }
 
           if (request.method === 'PUT') {
-            const body: any = await request.json().catch(() => null);
-            if (!body || typeof body !== 'object') {
-              return sendError('Invalid update payload', 400);
+            const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+            if (!parsedBody.ok) {
+              return sendError(parsedBody.error, parsedBody.status);
             }
+            const body = parsedBody.data as Record<string, any>;
 
             const nowIso = new Date().toISOString();
             const title = typeof body.title === 'string' ? body.title.trim() : null;
@@ -4599,10 +5736,11 @@ export default {
           }
 
           if (request.method === 'PUT') {
-            const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-            if (!body || typeof body !== 'object') {
-              return sendError('Invalid preferences payload', 400);
+            const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+            if (!parsedBody.ok) {
+              return sendError(parsedBody.error, parsedBody.status);
             }
+            const body = parsedBody.data;
 
             const existing = await env.DB.prepare(
               `SELECT theme, accent_family, accent_color, voice_id
@@ -4679,11 +5817,111 @@ export default {
           }
         }
 
+        // OpenRouter Credits Used tracking endpoints enforcing daily reset at 00:00 UTC [Commented by: Google AI Studio on 30/11/2026 17:27]
+        if (pathname === '/api/openrouter/credits' && request.method === 'GET') {
+          try {
+            await ensureD1Tables(env.DB);
+          } catch (d1InitErr) {
+            console.error('D1 openrouter credits init notice:', getSafeLogErrorLabel(d1InitErr));
+            return sendError('Database initialization unavailable; please retry request.', 503);
+          }
+
+          const { usageDateUtc, nextResetAtUtc } = getOpenRouterUtcResetWindow();
+          const nowIso = new Date().toISOString();
+          const row = await env.DB.prepare(
+            `SELECT credits_used, usage_date_utc FROM openrouter_credit_usage WHERE user_id = ?`
+          )
+            .bind(verifiedUserId)
+            .first<{ credits_used: number; usage_date_utc: string }>();
+
+          let creditsUsed = 0;
+          if (!row) {
+            creditsUsed = 0;
+          } else if (row.usage_date_utc !== usageDateUtc) {
+            // Reset count immediately when the 00:00 UTC rollover boundary has passed [Commented by: Google AI Studio on 30/11/2026 17:27]
+            await env.DB.prepare(
+              `UPDATE openrouter_credit_usage
+               SET credits_used = 0, usage_date_utc = ?, updated_at = ?
+               WHERE user_id = ?`
+            )
+              .bind(usageDateUtc, nowIso, verifiedUserId)
+              .run();
+            creditsUsed = 0;
+          } else {
+            creditsUsed = typeof row.credits_used === 'number' && row.credits_used >= 0 ? row.credits_used : 0;
+          }
+
+          return sendJson(
+            {
+              creditsUsed,
+              usageDateUtc,
+              nextResetAtUtc,
+              resetScheduleUtc: '00:00 UTC',
+            },
+            200
+          );
+        }
+
+        if (pathname === '/api/openrouter/credits/increment' && request.method === 'POST') {
+          try {
+            await ensureD1Tables(env.DB);
+          } catch (d1InitErr) {
+            console.error('D1 openrouter increment init notice:', getSafeLogErrorLabel(d1InitErr));
+            return sendError('Database initialization unavailable; please retry request.', 503);
+          }
+
+          const parsedBody = await readValidatedJsonBody(request, WORKER_BODY_LIMITS.STANDARD_JSON_BYTES);
+          if (!parsedBody.ok) {
+            return sendError(parsedBody.error, parsedBody.status);
+          }
+          const body = parsedBody.data;
+          let delta = 1;
+          if (body.count !== undefined) {
+            if (typeof body.count !== 'number' || !Number.isFinite(body.count) || Math.floor(body.count) < 1 || Math.floor(body.count) > 20) {
+              return sendError('Invalid credit increment count (must be between 1 and 20)', 400);
+            }
+            delta = Math.floor(body.count);
+          }
+
+          const { usageDateUtc, nextResetAtUtc } = getOpenRouterUtcResetWindow();
+          const nowIso = new Date().toISOString();
+
+          await env.DB.prepare(
+            `INSERT INTO openrouter_credit_usage (user_id, credits_used, usage_date_utc, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+               credits_used = CASE
+                 WHEN openrouter_credit_usage.usage_date_utc = excluded.usage_date_utc
+                   THEN openrouter_credit_usage.credits_used + excluded.credits_used
+                 ELSE excluded.credits_used
+               END,
+               usage_date_utc = excluded.usage_date_utc,
+               updated_at = excluded.updated_at`
+          )
+            .bind(verifiedUserId, delta, usageDateUtc, nowIso)
+            .run();
+
+          const updatedRow = await env.DB.prepare(
+            `SELECT credits_used FROM openrouter_credit_usage WHERE user_id = ?`
+          )
+            .bind(verifiedUserId)
+            .first<{ credits_used: number }>();
+
+          return sendJson(
+            {
+              creditsUsed: typeof updatedRow?.credits_used === 'number' ? updatedRow.credits_used : delta,
+              usageDateUtc,
+              nextResetAtUtc,
+              resetScheduleUtc: '00:00 UTC',
+            },
+            200
+          );
+        }
+
         return sendError('Endpoint not found', 404);
       } catch (dbErr: unknown) {
-        const error = dbErr as Error;
-        console.error('D1 Database Query Error:', error);
-        return sendError(`Database error: ${error.message}`, 500);
+        console.error('D1 Database Query Error:', getSafeLogErrorLabel(dbErr));
+        return sendError('Internal server error. Please retry.', 500);
       }
     }
 

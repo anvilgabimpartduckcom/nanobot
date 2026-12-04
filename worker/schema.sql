@@ -131,3 +131,12 @@ CREATE TABLE IF NOT EXISTS user_preferences (
   voice_id TEXT NOT NULL DEFAULT 'random',
   updated_at TEXT NOT NULL
 );
+
+-- 8. OpenRouter Credit Usage Table (Tracks daily OpenRouter request counter with 00:00 UTC automatic rollover)
+-- Added openrouter_credit_usage table for per-user daily OpenRouter request tracking [Commented by: Google AI Studio on 30/11/2026 17:30]
+CREATE TABLE IF NOT EXISTS openrouter_credit_usage (
+  user_id TEXT PRIMARY KEY,
+  credits_used INTEGER NOT NULL DEFAULT 0,
+  usage_date_utc TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

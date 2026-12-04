@@ -98,7 +98,8 @@ export async function saveOriginalFile(
         } else if (error) {
           errorMessage = `Storage error: ${error.message}`;
         }
-        console.warn('IndexedDB saveOriginalFile warning:', errorMessage, error);
+        // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+        console.warn('IndexedDB saveOriginalFile warning:', error?.name || 'IndexedDbSaveError');
         resolve({ success: false, error: errorMessage });
       };
 
@@ -112,7 +113,8 @@ export async function saveOriginalFile(
     });
   } catch (err: unknown) {
     const error = err as Error;
-    console.warn('IndexedDB open error during save:', error);
+    // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+    console.warn('IndexedDB open error during save:', err instanceof Error ? err.name : 'IndexedDbOpenError');
     return { success: false, error: error.message };
   }
 }

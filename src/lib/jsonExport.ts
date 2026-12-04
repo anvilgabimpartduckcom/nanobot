@@ -105,7 +105,7 @@ export function buildChatBackupPayload(
     exportedAt: exportedAtIso || new Date().toISOString(),
     conversation: {
       id: chat.id,
-      title: chat.title || 'Untitled Noodle',
+      title: chat.title || 'Untitled Chat', // Default exported chat title [Commented by: Google AI Studio on 30/11/2026 17:37]
       pinned: Boolean(chat.pinned),
       updatedAt: new Date(updatedMs).toISOString(),
       updatedTimestamp: updatedMs,
@@ -149,7 +149,8 @@ export function serializeChatBackupJson(
   return JSON.stringify(payload, null, 2);
 }
 
-export function exportNoodleAsJson(
+// Export chat session and file outputs as a JSON backup file [Commented by: Google AI Studio on 30/11/2026 17:37]
+export function exportChatAsJson(
   chat: ExportChatSession,
   fileOutputs: ExportFileOutput[] = []
 ): void {

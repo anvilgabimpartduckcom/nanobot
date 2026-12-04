@@ -14,7 +14,8 @@ export interface ResearchResult {
 
 // Standard dynamic web search
 export async function performDynamicSearch(query: string, apiKey: string, signal?: AbortSignal) {
-  if (!apiKey) return { text: '', sources: [], rawResults: [] };
+  // Never transmit locked or encrypted ciphertext tokens to external APIs [Commented by: Google AI Studio on 03/12/2026 15:22]
+  if (!apiKey || apiKey.trim().startsWith('enc:')) return { text: '', sources: [], rawResults: [] };
 
   try {
     const response = await fetch('https://api.tavily.com/search', {
@@ -47,7 +48,8 @@ export async function performDynamicSearch(query: string, apiKey: string, signal
 
     return { text, sources, rawResults };
   } catch (error) {
-    console.error('Tavily search error:', error);
+    // Log only non-secret exception classification inside API-key request handler [Commented by: Google AI Studio on 30/11/2026 17:18]
+    console.error('Tavily search error:', error instanceof Error ? error.name : 'TavilySearchError');
     return { text: '', sources: [], rawResults: [] };
   }
 }
@@ -60,8 +62,9 @@ export async function runDeepResearch(
   onProgress?: (status: string) => void,
   signal?: AbortSignal
 ): Promise<ResearchResult> {
-  if (!apiKey) {
-    throw new Error('Tavily Error: Please configure your Tavily API Key in Account Settings or Sign Up.');
+  // Never transmit locked or encrypted ciphertext tokens to Tavily Deep Research [Commented by: Google AI Studio on 03/12/2026 15:22]
+  if (!apiKey || apiKey.trim().startsWith('enc:')) {
+    throw new Error('Tavily Error: Your Tavily API Key is locked or missing. Unlock your credentials in Account Settings.');
   }
 
   onProgress?.(`Initiating Deep Research (${modelType === 'pro' ? 'Pro Comprehensive' : 'Mini Fast'})...`);
@@ -159,7 +162,7 @@ export async function runDeepResearch(
   } catch (error: unknown) {
     const err = error as Error;
     if (err.name === 'AbortError') throw err;
-    console.error('Deep research failure:', err);
+    console.error('Deep research failure:', err instanceof Error ? err.name : 'TavilyResearchError');
     throw new Error(`Tavily Deep Research Error: ${err.message || 'Failed to complete research task'}`);
   }
 }
@@ -176,7 +179,8 @@ export async function extractUrlsWithTavily(
   apiKey: string,
   signal?: AbortSignal
 ): Promise<ExtractedUrlResult[]> {
-  if (!apiKey || urls.length === 0) return [];
+  // Never transmit locked or encrypted ciphertext tokens to Tavily Extract [Commented by: Google AI Studio on 03/12/2026 15:22]
+  if (!apiKey || apiKey.trim().startsWith('enc:') || urls.length === 0) return [];
 
   try {
     const res = await fetch('https://api.tavily.com/extract', {
@@ -212,7 +216,7 @@ export async function extractUrlsWithTavily(
   } catch (err: unknown) {
     const e = err as Error;
     if (e.name === 'AbortError') throw e;
-    console.error('Tavily URL extract failure:', err);
+    console.error('Tavily URL extract failure:', err instanceof Error ? err.name : 'TavilyExtractError');
     return urls.map((u) => ({
       url: u,
       rawContent: '',

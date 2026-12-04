@@ -35,6 +35,17 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
     })
   : null;
 
+// Explicit credential unlock state so decryption failures never expose ciphertext as usable keys or silently succeed [Commented by: Google AI Studio on 03/12/2026 15:22]
+export type CredentialStatusState = 'unlocked' | 'locked' | 'decryption_failed';
+
+export interface CredentialStatus {
+  state: CredentialStatusState;
+  openrouterLocked: boolean;
+  tavilyLocked: boolean;
+  instructionsLocked: boolean;
+  message?: string;
+}
+
 // UserProfile model strictly without personal email column; auth_email stores internal randomized @nanobot.internal identifier [Commented by: Google AI Studio at 22/11/2026 14:33]
 export interface UserProfile {
   id: string;
@@ -47,6 +58,7 @@ export interface UserProfile {
   plugins_connected: Record<string, boolean>;
   salt: string;
   theme?: 'Neon Black' | 'Minimalist Light';
+  credential_status?: CredentialStatus;
 }
 
 // Removed FileCodeOutput Supabase model under H-5: file outputs now remain strictly browser-local [Commented by: Google AI Studio on 28/11/2026 07:30]
@@ -503,10 +515,11 @@ export async function signUpWithUsername(
     encryptedTavily = await encryptText(tvKey, cryptoKey, salt);
   } catch (cryptoErr: unknown) {
     const origMsg = getSupabaseErrorMessage(cryptoErr) || 'Failed to encrypt API credentials.';
-    console.error('Failed to encrypt credentials during signup:', origMsg);
+    const errLabel = cryptoErr instanceof Error ? cryptoErr.name : 'EncryptionError';
+    console.error('Failed to encrypt credentials during signup:', errLabel);
     const cleanupErr = await cleanupNewlyCreatedSession();
     if (cleanupErr) {
-      console.error('Orphaned auth session cleanup failed after encryption error:', cleanupErr);
+      console.error('Orphaned auth session cleanup failed after encryption error.');
       const err = new Error(
         `Account setup failed while encrypting your credentials (${origMsg}). Automatic local session cleanup also failed (${cleanupErr}); please clear browser site data or sign out before retrying.`
       ) as Error & { originalError?: string; cleanupError?: string | null };
@@ -581,11 +594,11 @@ export async function signUpWithUsername(
       ? `Database profile schema is out of date (${rawProfileMsg}). Please apply the latest Supabase migration and try again.`
       : rawProfileMsg;
 
-    console.error('Failed to create user profile in Supabase:', rawProfileMsg);
+    console.error('Failed to create user profile in Supabase:', profileErr.code || 'ProfileInsertError');
     const cleanupErr = await cleanupNewlyCreatedSession();
 
     if (cleanupErr) {
-      console.error('Orphaned auth session cleanup failed after profile creation error:', cleanupErr);
+      console.error('Orphaned auth session cleanup failed after profile creation error.');
       const err = new Error(
         `Account creation failed because your user profile could not be saved (${actionableMsg}). Automatic local session cleanup also failed (${cleanupErr}); please clear your browser session or sign out before retrying.`
       ) as Error & { originalError?: string; cleanupError?: string | null };
@@ -613,12 +626,176 @@ export async function signUpWithUsername(
     plugins_connected: initialPlugins,
     salt: salt,
     theme: 'Neon Black',
+    credential_status: {
+      state: 'unlocked',
+      openrouterLocked: false,
+      tavilyLocked: false,
+      instructionsLocked: false,
+    },
   };
 
   // Purge any obsolete localStorage profile cache instead of persisting decrypted credentials [Commented by: Google AI Studio at 23/11/2026 22:30]
   clearLegacyLocalProfileCache();
 
   return { user: resolvedUser, session };
+}
+
+// Detect enc:-prefixed ciphertext without narrowing string inputs to never on false branches [Commented by: Google AI Studio on 03/12/2026 15:25]
+export function isEncryptedCredentialValue(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().startsWith('enc:');
+}
+
+// Decrypt encrypted profile fields fail-closed: never expose ciphertext as usable credentials or treat failed decryption as unlocked [Commented by: Google AI Studio on 03/12/2026 15:22]
+export async function decryptProfileCredentials(
+  profileRow: {
+    openrouter_key?: string | null;
+    tavily_key?: string | null;
+    ai_instructions?: string | null;
+    salt?: string | null;
+  },
+  passwordSecret?: string
+): Promise<{
+  openrouter_key: string;
+  tavily_key: string;
+  ai_instructions: string;
+  credential_status: CredentialStatus;
+}> {
+  const rawOr = typeof profileRow.openrouter_key === 'string' ? profileRow.openrouter_key : '';
+  const rawTv = typeof profileRow.tavily_key === 'string' ? profileRow.tavily_key : '';
+  const rawInst = typeof profileRow.ai_instructions === 'string' ? profileRow.ai_instructions : '';
+
+  const orEncrypted = isEncryptedCredentialValue(rawOr);
+  const tvEncrypted = isEncryptedCredentialValue(rawTv);
+  const instEncrypted = isEncryptedCredentialValue(rawInst);
+  const hasAnyEncrypted = orEncrypted || tvEncrypted || instEncrypted;
+
+  if (!hasAnyEncrypted) {
+    return {
+      openrouter_key: rawOr,
+      tavily_key: rawTv,
+      ai_instructions: rawInst,
+      credential_status: {
+        state: 'unlocked',
+        openrouterLocked: false,
+        tavilyLocked: false,
+        instructionsLocked: false,
+      },
+    };
+  }
+
+  const trimmedSecret = typeof passwordSecret === 'string' ? passwordSecret.trim() : '';
+  if (!trimmedSecret) {
+    return {
+      openrouter_key: orEncrypted ? '' : rawOr,
+      tavily_key: tvEncrypted ? '' : rawTv,
+      ai_instructions: instEncrypted ? '' : rawInst,
+      credential_status: {
+        state: 'locked',
+        openrouterLocked: orEncrypted,
+        tavilyLocked: tvEncrypted,
+        instructionsLocked: instEncrypted,
+        message:
+          'Session restored, but your encrypted API credentials are locked. Enter your account password in Settings > Account to unlock them, or sign in again.',
+      },
+    };
+  }
+
+  let derivedKey: CryptoKey;
+  try {
+    derivedKey = await deriveKeyFromPassword(trimmedSecret, profileRow.salt || 'default_nanobot_salt');
+  } catch (err) {
+    console.warn('Credential key derivation failed:', err instanceof Error ? err.name : 'KeyDerivationError');
+    return {
+      openrouter_key: orEncrypted ? '' : rawOr,
+      tavily_key: tvEncrypted ? '' : rawTv,
+      ai_instructions: instEncrypted ? '' : rawInst,
+      credential_status: {
+        state: 'decryption_failed',
+        openrouterLocked: orEncrypted,
+        tavilyLocked: tvEncrypted,
+        instructionsLocked: instEncrypted,
+        message:
+          'Your encrypted credentials could not be unlocked. Password-based recovery with your encryption password or reauthentication in Settings > Account is required.',
+      },
+    };
+  }
+
+  let decryptedOr = orEncrypted ? '' : rawOr;
+  let decryptedTv = tvEncrypted ? '' : rawTv;
+  let decryptedInst = instEncrypted ? '' : rawInst;
+  let orFailed = false;
+  let tvFailed = false;
+  let instFailed = false;
+
+  if (orEncrypted) {
+    try {
+      const candidate = await decryptText(rawOr, derivedKey);
+      if (isEncryptedCredentialValue(candidate)) {
+        orFailed = true;
+      } else {
+        decryptedOr = candidate;
+      }
+    } catch (err) {
+      orFailed = true;
+      console.warn('OpenRouter key decryption failed:', err instanceof Error ? err.name : 'DecryptionError');
+    }
+  }
+
+  if (tvEncrypted) {
+    try {
+      const candidate = await decryptText(rawTv, derivedKey);
+      if (isEncryptedCredentialValue(candidate)) {
+        tvFailed = true;
+      } else {
+        decryptedTv = candidate;
+      }
+    } catch (err) {
+      tvFailed = true;
+      console.warn('Tavily key decryption failed:', err instanceof Error ? err.name : 'DecryptionError');
+    }
+  }
+
+  if (instEncrypted) {
+    try {
+      const candidate = await decryptText(rawInst, derivedKey);
+      if (isEncryptedCredentialValue(candidate)) {
+        instFailed = true;
+      } else {
+        decryptedInst = candidate;
+      }
+    } catch (err) {
+      instFailed = true;
+      console.warn('AI instructions decryption failed:', err instanceof Error ? err.name : 'DecryptionError');
+    }
+  }
+
+  if (orFailed || tvFailed || instFailed) {
+    return {
+      openrouter_key: decryptedOr,
+      tavily_key: decryptedTv,
+      ai_instructions: decryptedInst,
+      credential_status: {
+        state: 'decryption_failed',
+        openrouterLocked: orFailed,
+        tavilyLocked: tvFailed,
+        instructionsLocked: instFailed,
+        message:
+          'Your encrypted credentials could not be unlocked (incorrect encryption password or corrupted encrypted data). Password-based recovery with your original encryption password or reauthentication in Settings > Account is required.',
+      },
+    };
+  }
+
+  return {
+    openrouter_key: decryptedOr,
+    tavily_key: decryptedTv,
+    ai_instructions: decryptedInst,
+    credential_status: {
+      state: 'unlocked',
+      openrouterLocked: false,
+      tavilyLocked: false,
+      instructionsLocked: false,
+    },
+  };
 }
 
 // Genuine Supabase Auth Sign In retrieving stable internal auth email and migrating legacy accounts non-destructively [Commented by: Google AI Studio at 24/11/2026 09:45]
@@ -681,43 +858,21 @@ export async function signInWithUsername(
     void migrateLegacyAuthEmailOnServer(authData.session.access_token);
   }
 
-  // 3. Decrypt zero-knowledge encrypted credentials in browser memory
-  const derivedKey = await deriveKeyFromPassword(pwd, profileRow.salt || 'default_nanobot_salt');
-  let decryptedOr = profileRow.openrouter_key;
-  let decryptedTv = profileRow.tavily_key;
-  let decryptedInst = profileRow.ai_instructions || '';
-
-  try {
-    decryptedOr = await decryptText(profileRow.openrouter_key, derivedKey);
-  } catch (err) {
-    console.warn('OpenRouter key decryption note:', err);
-  }
-
-  try {
-    decryptedTv = await decryptText(profileRow.tavily_key, derivedKey);
-  } catch (err) {
-    console.warn('Tavily key decryption note:', err);
-  }
-
-  try {
-    if (profileRow.ai_instructions) {
-      decryptedInst = await decryptText(profileRow.ai_instructions, derivedKey);
-    }
-  } catch {
-    decryptedInst = profileRow.ai_instructions || '';
-  }
+  // 3. Decrypt zero-knowledge encrypted credentials in browser memory without ever leaking ciphertext on failure [Commented by: Google AI Studio on 03/12/2026 15:22]
+  const decryptedCreds = await decryptProfileCredentials(profileRow, pwd);
 
   const userProfile: UserProfile = {
     id: profileRow.id,
     username: profileRow.username,
     auth_email: profileRow.auth_email || sessionEmail,
-    openrouter_key: decryptedOr,
-    tavily_key: decryptedTv,
-    ai_instructions: decryptedInst,
+    openrouter_key: decryptedCreds.openrouter_key,
+    tavily_key: decryptedCreds.tavily_key,
+    ai_instructions: decryptedCreds.ai_instructions,
     model_training: profileRow.model_training ?? true,
     plugins_connected: profileRow.plugins_connected || {},
     salt: profileRow.salt,
     theme: profileRow.theme || 'Neon Black',
+    credential_status: decryptedCreds.credential_status,
   };
 
   // Purge any obsolete localStorage profile cache instead of persisting decrypted credentials [Commented by: Google AI Studio at 23/11/2026 22:30]
@@ -726,20 +881,24 @@ export async function signInWithUsername(
   return { user: userProfile, session: authData.session };
 }
 
-// Restore active Supabase session and user profile on app load without regenerating internal auth email [Commented by: Google AI Studio at 22/11/2026 14:33]
-export async function restoreActiveSession(passwordSecret?: string): Promise<{ user: UserProfile | null; session: Session | null }> {
+// Restore active Supabase session and user profile on app load without exposing locked ciphertext [Commented by: Google AI Studio on 03/12/2026 15:22]
+export async function restoreActiveSession(
+  passwordSecret?: string,
+  clientOverride?: SupabaseClient | null
+): Promise<{ user: UserProfile | null; session: Session | null }> {
   clearLegacyLocalProfileCache();
-  if (!supabase) return { user: null, session: null };
+  const activeClient = clientOverride !== undefined ? clientOverride : supabase;
+  if (!activeClient) return { user: null, session: null };
 
   try {
-    const { data: { session }, error: sessionErr } = await supabase.auth.getSession();
+    const { data: { session }, error: sessionErr } = await activeClient.auth.getSession();
     if (sessionErr || !session || !session.user) {
       return { user: null, session: null };
     }
 
     const userId = session.user.id;
     const sessionEmail = (session.user.email || '').trim().toLowerCase();
-    const { data: profileRow, error: profileErr } = await supabase
+    const { data: profileRow, error: profileErr } = await activeClient
       .from('user_profiles')
       .select('*')
       .eq('id', userId)
@@ -750,7 +909,7 @@ export async function restoreActiveSession(passwordSecret?: string): Promise<{ u
     }
 
     if (sessionEmail && !isLegacyAuthEmail(sessionEmail) && profileRow.auth_email !== sessionEmail) {
-      supabase
+      activeClient
         .from('user_profiles')
         .update({ auth_email: sessionEmail, updated_at: new Date().toISOString() })
         .eq('id', userId)
@@ -761,40 +920,96 @@ export async function restoreActiveSession(passwordSecret?: string): Promise<{ u
       void migrateLegacyAuthEmailOnServer(session.access_token);
     }
 
-    let decryptedOr = profileRow.openrouter_key;
-    let decryptedTv = profileRow.tavily_key;
-    let decryptedInst = profileRow.ai_instructions || '';
-
-    if (passwordSecret) {
-      try {
-        const key = await deriveKeyFromPassword(passwordSecret, profileRow.salt || 'default_nanobot_salt');
-        decryptedOr = await decryptText(profileRow.openrouter_key, key);
-        decryptedTv = await decryptText(profileRow.tavily_key, key);
-        if (profileRow.ai_instructions) {
-          decryptedInst = await decryptText(profileRow.ai_instructions, key);
-        }
-      } catch (e) {
-        console.warn('Password decryption failed during restore:', e);
-      }
-    }
+    const decryptedCreds = await decryptProfileCredentials(profileRow, passwordSecret);
 
     const userProfile: UserProfile = {
       id: profileRow.id,
       username: profileRow.username,
       auth_email: profileRow.auth_email || sessionEmail || undefined,
-      openrouter_key: decryptedOr,
-      tavily_key: decryptedTv,
-      ai_instructions: decryptedInst,
+      openrouter_key: decryptedCreds.openrouter_key,
+      tavily_key: decryptedCreds.tavily_key,
+      ai_instructions: decryptedCreds.ai_instructions,
       model_training: profileRow.model_training ?? true,
       plugins_connected: profileRow.plugins_connected || {},
       salt: profileRow.salt,
       theme: profileRow.theme || 'Neon Black',
+      credential_status: decryptedCreds.credential_status,
     };
 
     return { user: userProfile, session };
   } catch (err) {
-    console.warn('Failed to restore Supabase session:', err);
+    console.warn('Failed to restore Supabase session:', err instanceof Error ? err.name : 'SessionRestoreError');
     return { user: null, session: null };
+  }
+}
+
+// Re-fetch and decrypt stored profile credentials in browser memory without modifying Supabase records [Commented by: Google AI Studio on 03/12/2026 15:22]
+export async function unlockProfileCredentials(
+  userId: string,
+  passwordSecret: string,
+  clientOverride?: SupabaseClient | null
+): Promise<{ unlocked: boolean; user: UserProfile | null; error?: string }> {
+  const trimmedSecret = passwordSecret.trim();
+  if (!trimmedSecret) {
+    return {
+      unlocked: false,
+      user: null,
+      error: 'Please enter your account password to unlock your encrypted credentials.',
+    };
+  }
+
+  const activeClient = clientOverride !== undefined ? clientOverride : supabase;
+  if (!activeClient) {
+    return {
+      unlocked: false,
+      user: null,
+      error: 'Authentication service is not configured. Please sign in again to unlock credentials.',
+    };
+  }
+
+  try {
+    const { data: profileRow, error: profileErr } = await activeClient
+      .from('user_profiles')
+      .select('*')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (profileErr || !profileRow) {
+      return {
+        unlocked: false,
+        user: null,
+        error: 'Unable to load your profile record to unlock credentials. Please sign in again.',
+      };
+    }
+
+    const decryptedCreds = await decryptProfileCredentials(profileRow, trimmedSecret);
+    const userProfile: UserProfile = {
+      id: profileRow.id,
+      username: profileRow.username,
+      auth_email: profileRow.auth_email || undefined,
+      openrouter_key: decryptedCreds.openrouter_key,
+      tavily_key: decryptedCreds.tavily_key,
+      ai_instructions: decryptedCreds.ai_instructions,
+      model_training: profileRow.model_training ?? true,
+      plugins_connected: profileRow.plugins_connected || {},
+      salt: profileRow.salt,
+      theme: profileRow.theme || 'Neon Black',
+      credential_status: decryptedCreds.credential_status,
+    };
+
+    const unlocked = decryptedCreds.credential_status.state === 'unlocked';
+    return {
+      unlocked,
+      user: userProfile,
+      error: unlocked ? undefined : decryptedCreds.credential_status.message,
+    };
+  } catch (err) {
+    console.warn('Profile credential unlock error:', err instanceof Error ? err.name : 'UnlockError');
+    return {
+      unlocked: false,
+      user: null,
+      error: 'Credentials could not be unlocked. Verify your encryption password or sign in again.',
+    };
   }
 }
 
@@ -814,7 +1029,7 @@ export async function signOutSupabase(): Promise<void> {
   }
 
   if (globalErrorMessage) {
-    console.warn('Supabase sign out error; ensuring local session termination:', globalErrorMessage);
+    console.warn('Supabase sign out returned error; ensuring local session termination.');
     const localRes = await supabase.auth.signOut({ scope: 'local' });
     if (localRes?.error) {
       throw new Error(localRes.error.message || globalErrorMessage);
@@ -822,7 +1037,7 @@ export async function signOutSupabase(): Promise<void> {
   }
 }
 
-// Update profile in Supabase using strict auth.uid() = id isolation and fail-closed encryption [Commented by: Google AI Studio on 01/11/2026 04:18 PM]
+// Update profile in Supabase using strict auth.uid() = id isolation and fail-closed encryption [Commented by: Google AI Studio on 03/12/2026 15:25]
 export async function updateUserProfileInSupabase(
   userId: string,
   updatedFields: {
@@ -835,9 +1050,19 @@ export async function updateUserProfileInSupabase(
     theme?: string;
   },
   passwordSecret?: string,
-  salt?: string
+  salt?: string,
+  clientOverride?: SupabaseClient | null
 ): Promise<boolean> {
-  if (!supabase) return false;
+  // Reject raw encrypted tokens before any client or DB call so ciphertext can never overwrite stored credentials [Commented by: Google AI Studio on 03/12/2026 15:25]
+  if (
+    isEncryptedCredentialValue(updatedFields.openrouter_key) ||
+    isEncryptedCredentialValue(updatedFields.tavily_key) ||
+    isEncryptedCredentialValue(updatedFields.ai_instructions)
+  ) {
+    throw new Error('Encryption failed closed: Encrypted ciphertext cannot be persisted as a credential update.');
+  }
+
+  const activeClient = clientOverride !== undefined ? clientOverride : supabase;
 
   const payload: Record<string, unknown> = {
     updated_at: new Date().toISOString(),
@@ -867,33 +1092,41 @@ export async function updateUserProfileInSupabase(
     try {
       const key = await deriveKeyFromPassword(passwordSecret, salt);
       if (updatedFields.openrouter_key !== undefined) {
+        if (!updatedFields.openrouter_key.trim()) {
+          throw new Error('Encryption failed closed: Cannot overwrite OpenRouter API key with an empty value.');
+        }
         payload.openrouter_key = await encryptText(updatedFields.openrouter_key, key, salt);
       }
       if (updatedFields.tavily_key !== undefined) {
+        if (!updatedFields.tavily_key.trim()) {
+          throw new Error('Encryption failed closed: Cannot overwrite Tavily API key with an empty value.');
+        }
         payload.tavily_key = await encryptText(updatedFields.tavily_key, key, salt);
       }
       if (updatedFields.ai_instructions !== undefined) {
         payload.ai_instructions = updatedFields.ai_instructions ? await encryptText(updatedFields.ai_instructions, key, salt) : '';
       }
     } catch (encErr) {
-      console.error('Credential encryption error during profile update; failing closed:', encErr);
+      console.error('Credential encryption error during profile update; failing closed:', encErr instanceof Error ? encErr.name : 'EncryptionError');
       throw encErr;
     }
   }
 
+  if (!activeClient) return false;
+
   try {
-    const { error } = await supabase
+    const { error } = await activeClient
       .from('user_profiles')
       .update(payload)
       .eq('id', userId);
 
     if (error) {
-      console.error('Failed to update user profile in Supabase:', error.message);
+      console.error('Failed to update user profile in Supabase:', error.code || 'ProfileUpdateError');
       return false;
     }
     return true;
   } catch (err) {
-    console.error('Supabase profile update exception:', err);
+    console.error('Supabase profile update exception:', err instanceof Error ? err.name : 'ProfileUpdateException');
     return false;
   }
 }
@@ -934,7 +1167,7 @@ export async function deleteUserAccountFromSupabase(userId: string): Promise<boo
         } else {
           const errJson = await res.json().catch(() => ({}));
           const message = errJson.error || `Worker account deletion failed with status ${res.status}`;
-          console.error('Complete account deletion error:', message);
+          console.error('Complete account deletion error: HTTP', res.status);
           throw new Error(message);
         }
       }
@@ -951,7 +1184,7 @@ export async function deleteUserAccountFromSupabase(userId: string): Promise<boo
     await supabase.auth.signOut().catch(() => {});
     return true;
   } catch (err) {
-    console.error('Failed to delete account from Supabase:', err);
+    console.error('Failed to delete account from Supabase:', err instanceof Error ? err.name : 'AccountDeleteError');
     throw err;
   }
 }

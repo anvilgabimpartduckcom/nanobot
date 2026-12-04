@@ -116,7 +116,8 @@ GRANT EXECUTE ON FUNCTION public.check_username_available(TEXT) TO anon, authent
 CREATE TABLE IF NOT EXISTS public.conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL DEFAULT 'New Noodle',
+    -- Standardized default conversation title as Chat [Commented by: Google AI Studio on 30/11/2026 17:37]
+    title TEXT NOT NULL DEFAULT 'New Chat',
     pinned BOOLEAN NOT NULL DEFAULT FALSE,
     share_id TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
@@ -252,7 +253,7 @@ BEGIN
                 ELSE gen_random_uuid() 
             END,
             c.user_id,
-            COALESCE(c.title_ciphertext, 'Migrated Noodle'),
+            COALESCE(c.title_ciphertext, 'Migrated Chat'),
             COALESCE(c.pinned, FALSE),
             c.created_at,
             c.updated_at
@@ -292,7 +293,7 @@ BEGIN
     VALUES (
         p_conversation_id,
         v_user_id,
-        COALESCE(p_title, 'New Noodle'),
+        COALESCE(p_title, 'New Chat'),
         COALESCE(p_pinned, FALSE),
         p_share_id,
         COALESCE(p_updated_at, timezone('utc'::text, now()))

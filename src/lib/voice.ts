@@ -149,8 +149,13 @@ export async function synthesizeFishSpeech(params: {
   voiceId: string;
   modelTrainingEnabled: boolean;
   signal?: AbortSignal;
+  onRequestDispatched?: () => void;
 }): Promise<FishSpeechResult> {
-  const { openrouterKey, text, voiceId, modelTrainingEnabled, signal } = params;
+  const { openrouterKey, text, voiceId, modelTrainingEnabled, signal, onRequestDispatched } = params;
+  // Never transmit locked or encrypted ciphertext tokens to OpenRouter TTS [Commented by: Google AI Studio on 03/12/2026 15:22]
+  if (!openrouterKey || openrouterKey.trim().startsWith('enc:')) {
+    throw new Error('Speech Authentication Error: Your OpenRouter API key is locked or missing. Unlock your credentials in Account Settings.');
+  }
   const preparedInput = prepareFishAudioInput(text);
   if (!preparedInput) {
     throw new Error('Nothing to synthesize into speech.');
@@ -188,10 +193,15 @@ export async function synthesizeFishSpeech(params: {
   let includeProvider = optOutTraining;
   let includeVoice = true;
   let res: Response | null = null;
+  let countedDispatch = false; // Count logical OpenRouter TTS request once without double-counting internal fallbacks [Commented by: Google AI Studio on 30/11/2026 17:27]
 
   while (attempt < 3) {
     attempt += 1;
     res = await sendSpeechRequest(includeProvider, includeVoice);
+    if (!countedDispatch && !(res.status === 400 && (includeProvider || includeVoice))) {
+      countedDispatch = true;
+      onRequestDispatched?.();
+    }
 
     if (res.ok) break;
 

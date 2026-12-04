@@ -57,7 +57,8 @@ export async function uploadArchiveToR2(
     localStorage.setItem(`nanobot_r2_archive_${chatId}`, encryptedJsonBlob);
     return true;
   } catch (err) {
-    console.warn('R2 upload note: Using client-side archive buffer', err);
+    // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+    console.warn('R2 upload note: Using client-side archive buffer:', err instanceof Error ? err.name : 'R2UploadError');
     try {
       localStorage.setItem(`nanobot_r2_archive_${chatId}`, encryptedJsonBlob);
       return true;
@@ -82,7 +83,8 @@ export async function fetchArchiveFromR2(chatId: string): Promise<string | null>
         return await response.text();
       }
     } catch (err) {
-      console.warn('R2 fetch note: Falling back to local archive buffer', err);
+      // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+      console.warn('R2 fetch note: Falling back to local archive buffer:', err instanceof Error ? err.name : 'R2FetchError');
     }
   }
 

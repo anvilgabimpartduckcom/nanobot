@@ -1,17 +1,18 @@
 // nanobot Comprehensive Supabase Auth, Database, Storage, and RLS Verification Suite [Commented by: Google AI Studio on 01/11/2026 04:18 PM]
 
-import { formatAuthEmail, formatLegacyAuthEmail, isLegacyAuthEmail, validateUsername, deleteUserAccountFromSupabase } from '../src/lib/supabase';
+import { formatAuthEmail, formatLegacyAuthEmail, isLegacyAuthEmail, validateUsername, deleteUserAccountFromSupabase, restoreActiveSession } from '../src/lib/supabase';
 import { NANOBOT_BACKUP_FILENAME, buildChatBackupPayload, serializeChatBackupJson } from '../src/lib/jsonExport';
 import { generateSalt, deriveKeyFromPassword, encryptText, decryptText, decryptData, generateShareKey, encryptShareSnapshot, decryptShareSnapshot } from '../src/lib/crypto';
-// Import pure shared noodle utilities for Stage 4D verification [Commented by: Google AI Studio at 24/11/2026 17:13]
+import { safeUrl } from '../src/lib/markdown';
+// Import pure shared chat utilities for Stage 4D verification [Commented by: Google AI Studio on 30/11/2026 17:30]
 import {
   buildShareSnapshotMessages,
   copyTextToClipboard,
   createForkedChatSession,
   extractShareIdFromInput,
-  SHARED_NOODLE_PRIVACY_DISCLOSURE,
+  SHARED_CHAT_PRIVACY_DISCLOSURE,
 } from '../src/lib/shareUtils';
-// Import pure local storage and worker client modules for H-5 regression testing [Commented by: Google AI Studio on 28/11/2026 07:35]
+// Import pure local storage and worker client modules for H-5 and two-window sync / credits regression testing [Commented by: Google AI Studio on 30/11/2026 17:30]
 import {
   REGULAR_GUEST_CHATS_KEY,
   LEGACY_ENCRYPTED_CHATS_KEY,
@@ -23,6 +24,13 @@ import {
   loadRegularChatsLocally,
   saveIncognitoChatsLocally,
   loadIncognitoChatsLocally,
+  upsertRegularChatLocally,
+  upsertIncognitoChatLocally,
+  mergeLocalChatLists,
+  loadOpenRouterCreditsLocally,
+  saveOpenRouterCreditsLocally,
+  incrementOpenRouterCreditsLocally,
+  getOpenRouterUtcResetWindow,
   setIncognitoModeFlagLocally,
   getIncognitoModeFlagLocally,
   clearIncognitoHistoryLocally,
@@ -301,10 +309,10 @@ async function runAuthAndDatabaseTests() {
   assert(
     localChatStorageTs.includes('export async function saveRegularChatsLocally') &&
     localChatStorageTs.includes('export function saveIncognitoChatsLocally') &&
-    appContent.includes('saveRegularChatsLocally') &&
-    appContent.includes('saveIncognitoChatsLocally'),
+    appContent.includes('upsertRegularChatLocally') &&
+    appContent.includes('upsertIncognitoChatLocally'),
     'App Delegates Regular & Incognito Persistence Exclusively to Local Storage',
-    'src/App.tsx uses localChatStorage helpers exclusively for both regular and incognito chats.'
+    'src/App.tsx uses localChatStorage atomic upsert/mutation helpers exclusively for both regular and incognito chats.'
   );
 
   // =========================================================================
@@ -427,11 +435,12 @@ async function runAuthAndDatabaseTests() {
     'Reconciliation migration non-destructively retains legacy email column with NULL allowed.'
   );
 
-  const deprecateMigrationPath = path.resolve(process.cwd(), 'supabase/migrations/20261104_deprecate_legacy_email.sql');
+  const deprecateMigrationPath = path.resolve(process.cwd(), 'supabase/manual-migrations/20261104_deprecate_legacy_email.sql');
+  const activeLegacyDeprecatePath = path.resolve(process.cwd(), 'supabase/migrations/20261104_deprecate_legacy_email.sql');
   assert(
-    fs.existsSync(deprecateMigrationPath),
-    'Separate Optional Deprecation Migration Provided',
-    'Destructive email column cleanup is isolated in a separate optional proposal file.'
+    fs.existsSync(deprecateMigrationPath) && !fs.existsSync(activeLegacyDeprecatePath),
+    'Separate Optional Deprecation Migration Isolated Outside Auto-Migrations',
+    'Destructive email column cleanup is isolated in supabase/manual-migrations/ and absent from supabase/migrations/.'
   );
 
   assert(
@@ -746,12 +755,12 @@ async function runAuthAndDatabaseTests() {
   const legacyPdfExportPath = path.resolve(process.cwd(), 'src/lib/pdfExport.ts');
   assert(
     !fs.existsSync(legacyPdfExportPath) &&
-    !appContent.includes('exportNoodleAsPdf') &&
     !appContent.includes('Export as PDF') &&
+    appContent.includes('exportChatAsJson') &&
     appContent.includes('Export as JSON') &&
     appContent.includes('exportStatusNotice'),
-    'PDF Export Completely Replaced With JSON Export UI',
-    'src/lib/pdfExport.ts removed and App.tsx exposes client-side Export as JSON with error notification banner.'
+    'PDF & TXT Export Replaced With Validated JSON Export UI',
+    'src/lib/pdfExport.ts removed and App.tsx exposes client-side Export as JSON with empty-chat validation and error notification banner.'
   );
 
   const sampleUnicodeContent =
@@ -1042,21 +1051,32 @@ async function runAuthAndDatabaseTests() {
   }
 
   // =========================================================================
-  // 18. Stage 2 CSP Report-Only Policy & Local Asset Verification [Commented by: Google AI Studio at 23/11/2026 23:13]
+  // 18. Phase 2 Enforced CSP, Required Origins & Local Asset Verification [Commented by: Google AI Studio on 04/12/2026 16:35]
   // =========================================================================
-  console.log('\n--- 18. Stage 2 CSP Report-Only Policy Verification ---');
+  console.log('\n--- 18. Phase 2 Enforced Content Security Policy Verification ---');
 
   const netlifyToml = fs.readFileSync(path.resolve(process.cwd(), 'netlify.toml'), 'utf8');
   const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
   const mainTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/main.tsx'), 'utf8');
-  const cspMatch = netlifyToml.match(/Content-Security-Policy-Report-Only\s*=\s*"([^"]+)"/);
-  const cspHeader = cspMatch ? cspMatch[1] : '';
-  const hasEnforcedCsp = /(^|\n)\s*Content-Security-Policy\s*=/.test(netlifyToml);
+  const pluginsTs = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/plugins.ts'), 'utf8');
+
+  const enforcedCspMatch = netlifyToml.match(/(?:^|\n)\s*Content-Security-Policy\s*=\s*"([^"]+)"/);
+  const cspHeader = enforcedCspMatch ? enforcedCspMatch[1] : '';
+  const hasActiveReportOnly = /(?:^|\n)\s*Content-Security-Policy-Report-Only\s*=/.test(netlifyToml);
+  const hasCommentedReportOnlyOption = /#\s*Content-Security-Policy-Report-Only\s*=/.test(netlifyToml);
 
   assert(
-    Boolean(cspHeader) && !hasEnforcedCsp,
-    'CSP Remains Strictly in Report-Only Mode',
-    'netlify.toml defines Content-Security-Policy-Report-Only without enabling enforced Content-Security-Policy.'
+    Boolean(cspHeader) && !hasActiveReportOnly && hasCommentedReportOnlyOption,
+    'CSP Enforced in netlify.toml with Commented Report-Only Transition Option',
+    'netlify.toml emits enforced Content-Security-Policy without live Report-Only override while keeping a commented Report-Only transition template.'
+  );
+
+  assert(
+    /(?:^|\n)\s*X-Frame-Options\s*=\s*"SAMEORIGIN"/.test(netlifyToml) &&
+    /(?:^|\n)\s*X-Content-Type-Options\s*=\s*"nosniff"/.test(netlifyToml) &&
+    /(?:^|\n)\s*Referrer-Policy\s*=\s*"strict-origin-when-cross-origin"/.test(netlifyToml),
+    'Existing Netlify Security Headers Preserved Alongside Enforced CSP',
+    'Preserved X-Frame-Options, X-Content-Type-Options, and Referrer-Policy in netlify.toml.'
   );
 
   const cspDirectives = Object.fromEntries(
@@ -1075,21 +1095,23 @@ async function runAuthAndDatabaseTests() {
     cspDirectives['script-src'] === "'self'" &&
     !/(\*|\*\.)/.test(cspHeader) &&
     !/(^|\s)https:(\s|$)/.test(cspHeader),
-    'CSP Prohibits Broad Wildcards, unsafe-eval, and Script unsafe-inline',
-    'script-src is locked to self with zero broad wildcards or unsafe script directives.'
+    'Enforced CSP Prohibits Broad Wildcards, unsafe-eval, and Script unsafe-inline',
+    'script-src is strictly locked to self with zero broad wildcards or unsafe script directives.'
   );
 
   assert(
     cspDirectives['style-src-elem'] === "'self'" &&
     cspDirectives['style-src-attr'] === "'unsafe-inline'" &&
+    cspDirectives['font-src'] === "'self' data:" &&
+    cspDirectives['media-src'] === "'self' blob: data:" &&
     cspDirectives['frame-src'] === "'none'" &&
     cspDirectives['worker-src'] === "'none'" &&
     cspDirectives['object-src'] === "'none'" &&
     cspDirectives['base-uri'] === "'self'" &&
     cspDirectives['form-action'] === "'self'" &&
     cspDirectives['frame-ancestors'] === "'self'",
-    'CSP Enforces Granular Style, Frame, Worker, Object & Navigation Directives',
-    'style-src-elem blocks injected <style> elements while style-src-attr preserves KaTeX inline attributes.'
+    'Enforced CSP Covers Style, Font, Media, Frame, Worker, Object & Navigation Directives',
+    'style-src-elem blocks injected <style> elements while style-src-attr, font-src, and media-src preserve KaTeX and Fish Audio TTS.'
   );
 
   const requiredConnectOrigins = [
@@ -1099,27 +1121,20 @@ async function runAuthAndDatabaseTests() {
     'https://openrouter.ai',
     'https://api.tavily.com',
   ];
-  const requiredImgOrigins = [
-    "'self'",
-    'data:',
-    'https://www.cloudflare.com',
-    'https://github.githubassets.com',
-    'https://www.netlify.com',
-    'https://supabase.com',
-    'https://ssl.gstatic.com',
-    'https://www.firecrawl.dev',
-    'https://tavily.com',
-    'https://www.notion.so',
-    'https://a.slack-edge.com',
-  ];
+  const pluginIconOrigins = Array.from(
+    new Set(
+      Array.from(pluginsTs.matchAll(/iconUrl:\s*'(https:\/\/[^']+)'/g)).map((m) => new URL(m[1]).origin)
+    )
+  );
+  const requiredImgOrigins = ["'self'", 'data:', ...pluginIconOrigins];
   const connectTokens = (cspDirectives['connect-src'] || '').split(/\s+/);
   const imgTokens = (cspDirectives['img-src'] || '').split(/\s+/);
 
   assert(
     requiredConnectOrigins.every((origin) => connectTokens.includes(origin)) &&
     requiredImgOrigins.every((origin) => imgTokens.includes(origin)),
-    'CSP Allowlists All Explicit Required API and Plugin Icon Origins',
-    'connect-src and img-src explicitly permit Supabase, Cloudflare Worker, OpenRouter, Tavily, data: uploads, and all 9 plugin icon hosts.'
+    'Enforced CSP Allowlists All Required API & MCP Plugin Icon Origins',
+    'connect-src and img-src explicitly allow Supabase, Cloudflare Worker, OpenRouter, Tavily, data: uploads, and every MCP plugin icon host.'
   );
 
   assert(
@@ -1130,6 +1145,23 @@ async function runAuthAndDatabaseTests() {
     'External CSS CDNs Removed & Bundled Locally',
     'index.html has zero CDN stylesheet links and src/main.tsx bundles KaTeX and Highlight.js CSS locally.'
   );
+
+  const distIndexPath = path.resolve(process.cwd(), 'dist/index.html');
+  if (fs.existsSync(distIndexPath)) {
+    const distHtml = fs.readFileSync(distIndexPath, 'utf8');
+    const scriptTags = Array.from(distHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi));
+    const hasExecutableInlineScript = scriptTags.some(([, attrs, body]) => {
+      const isJsonLd = /type\s*=\s*["']application\/ld\+json["']/i.test(attrs);
+      const hasSrc = /\bsrc\s*=/i.test(attrs);
+      return !isJsonLd && (!hasSrc || body.trim().length > 0);
+    });
+    const hasInlineStyleBlock = /<style\b/i.test(distHtml);
+    assert(
+      !hasExecutableInlineScript && !hasInlineStyleBlock,
+      'Production dist/index.html Contains Zero Inline Scripts or <style> Blocks',
+      'Built dist/index.html uses only external module scripts and stylesheets compatible with enforced script-src/style-src-elem self.'
+    );
+  }
 
   // =========================================================================
   // 19. Stage 4 Auth Failure Cleanup, Fail-Closed RPCs, Markdown Image Privacy & Modal Scroll Tests [Commented by: Google AI Studio at 24/11/2026 09:45]
@@ -1477,7 +1509,7 @@ async function runAuthAndDatabaseTests() {
       forbidTags.includes(t)
     ) &&
     ['srcset', 'poster', 'background'].every((a) => forbidAttrs.includes(a)) &&
-    !styleCssImgData.attrValue.includes('https://evil.test') &&
+    styleCssImgData.attrValue === 'background-image: none; color: red;' &&
     styleKatexData.attrValue === 'height:0.6944em;top:-2.55em;' &&
     svgUseExternalData.keepAttr === false,
     'Markdown Blocks Remote Images & CSS/SVG Fetches While Preserving KaTeX Styles',
@@ -1646,9 +1678,9 @@ async function runAuthAndDatabaseTests() {
   );
 
   // =========================================================================
-  // 20. Stage 4D/4E Shared Noodle Security, Privacy, Revocation, Clipboard & Fork Tests [Commented by: Google AI Studio at 24/11/2026 22:57]
+  // 20. Stage 4D/4E Shared Chat Security, Privacy, Revocation, Clipboard & Fork Tests [Commented by: Google AI Studio on 30/11/2026 17:30]
   // =========================================================================
-  console.log('\n--- 20. Stage 4D/4E Shared Noodle Security, Privacy, Revocation, Clipboard & Fork Tests ---');
+  console.log('\n--- 20. Stage 4D/4E Shared Chat Security, Privacy, Revocation, Clipboard & Fork Tests ---');
 
   // 20.1 Snapshot construction preserves conversation content/sources/attachment names while excluding internal reasoning, metadata, credentials, and raw bytes/fileIds
   const rawMessagesForShare = [
@@ -1699,7 +1731,7 @@ async function runAuthAndDatabaseTests() {
 
   // 20.2 Share URL / ID parsing handles query links, path links, trailing slashes, and malformed encoding safely
   const parsedQueryUrl = extractShareIdFromInput('https://nanobot-chatbot.netlify.app/?share=abc-123_xyz');
-  const parsedPathUrl = extractShareIdFromInput('https://nanobot-api.workers.dev/api/public/shares/share_456/');
+  const parsedPathUrl = extractShareIdFromInput('https://nanobot-api.workers.dev/api/public/shares/share_456/', 'https://nanobot-api.workers.dev');
   const parsedBareId = extractShareIdFromInput('share-789');
   const parsedEmpty = extractShareIdFromInput('   ');
   const parsedBadEncoding = extractShareIdFromInput('share=%E0%A4%A');
@@ -1780,21 +1812,21 @@ async function runAuthAndDatabaseTests() {
   const workerClientPath = path.resolve(process.cwd(), 'src/lib/workerClient.ts');
   const workerClientTs = fs.readFileSync(workerClientPath, 'utf8');
   const privacyAccurate =
-    SHARED_NOODLE_PRIVACY_DISCLOSURE.includes('Anyone with this link') &&
-    SHARED_NOODLE_PRIVACY_DISCLOSURE.includes('Cloudflare sharing database') &&
-    SHARED_NOODLE_PRIVACY_DISCLOSURE.includes('separate from your browser-local personal history') &&
-    SHARED_NOODLE_PRIVACY_DISCLOSURE.includes('30 days') &&
-    SHARED_NOODLE_PRIVACY_DISCLOSURE.includes('revoke') &&
-    SHARED_NOODLE_PRIVACY_DISCLOSURE.includes('internal model reasoning') &&
+    SHARED_CHAT_PRIVACY_DISCLOSURE.includes('Anyone with this link') &&
+    SHARED_CHAT_PRIVACY_DISCLOSURE.includes('Cloudflare sharing database') &&
+    SHARED_CHAT_PRIVACY_DISCLOSURE.includes('separate from your browser-local personal history') &&
+    SHARED_CHAT_PRIVACY_DISCLOSURE.includes('30 days') &&
+    SHARED_CHAT_PRIVACY_DISCLOSURE.includes('revoke') &&
+    SHARED_CHAT_PRIVACY_DISCLOSURE.includes('internal model reasoning') &&
     !workerIndexSql.includes('zero-knowledge shareable');
 
   const appShareFeedbackWired =
     appContent.includes('Sharing is unavailable while signed out') &&
-    appContent.includes('Sharing is unavailable while Incognito Noodle mode is active') &&
-    appContent.includes('Cannot share an empty noodle') &&
+    appContent.includes('Sharing is unavailable while Incognito Chat mode is active') &&
+    appContent.includes('Cannot share an empty chat') &&
     appContent.includes('Share link created, but automatic copying failed') &&
     appContent.includes('Share link created and copied to clipboard.') &&
-    appContent.includes('Viewing a read-only shared noodle.') &&
+    appContent.includes('Viewing a read-only shared chat.') &&
     appContent.includes('sharedChatView && !currentUser') &&
     !appContent.includes('shareId: res.share.id') &&
     workerClientTs.includes('parsed?.error');
@@ -1815,7 +1847,7 @@ async function runAuthAndDatabaseTests() {
     appContent.includes('Confirm Revoke') &&
     appContent.includes('requestRevokeShareForChat') &&
     appContent.includes('handleConfirmRevokeShare') &&
-    appContent.includes('Share link revoked. Anyone with the previous link can no longer view or fork this noodle.');
+    appContent.includes('Share link revoked. Anyone with the previous link can no longer view or fork this chat.');
 
   assert(
     revokeWired,
@@ -2008,7 +2040,13 @@ async function runAuthAndDatabaseTests() {
     const method = init?.method || 'GET';
     networkRequests.push({ url: urlStr, method });
 
-    if (urlStr.includes('/api/public/shares/share_h5_test')) {
+    let mockSharePathname = '';
+    try {
+      mockSharePathname = new URL(urlStr).pathname;
+    } catch {
+      mockSharePathname = '';
+    }
+    if (mockSharePathname === '/api/public/shares/share_h5_test') {
       return new Response(
         JSON.stringify({
           success: true,
@@ -2063,7 +2101,7 @@ async function runAuthAndDatabaseTests() {
     const signedInChats = [
       {
         id: 'reg-user-1',
-        title: 'Private Encrypted Noodle',
+        title: 'Private Encrypted Chat',
         messages: [
           { role: 'user' as const, content: 'Confidential user prompt' },
           { role: 'ai' as const, content: 'Confidential AI answer', reasoning: 'Local chain of thought' },
@@ -2273,7 +2311,13 @@ async function runAuthAndDatabaseTests() {
     assert(
       publicShareRes.success === true &&
         publicShareRes.share?.title === 'Public Shared Topic' &&
-        networkRequests.some((r) => r.method === 'GET' && r.url.includes('/api/public/shares/share_h5_test')) &&
+        networkRequests.some((r) => {
+          try {
+            return r.method === 'GET' && new URL(r.url).pathname === '/api/public/shares/share_h5_test';
+          } catch {
+            return false;
+          }
+        }) &&
         forkedFromPublic !== null &&
         forkedFromPublic.id === 'fork-h5-1' &&
         !('shareId' in forkedFromPublic) &&
@@ -2404,12 +2448,12 @@ async function runAuthAndDatabaseTests() {
     // Regression 8C: Accurate Privacy Disclosures in AboutModal & SettingsModal (no misleading localStorage security claims)
     const disclosuresAccurate =
       aboutModalContent.includes('Account &amp; authentication data (Supabase)') &&
-      aboutModalContent.includes('Shared Noodles (Cloudflare)') &&
+      aboutModalContent.includes('Shared Chats (Cloudflare)') &&
       aboutModalContent.includes('Regular chats (Browser localStorage)') &&
       aboutModalContent.includes('Incognito chats (Browser localStorage)') &&
       aboutModalContent.includes('does not protect data against malicious browser extensions, XSS, or compromise of the local browser or device') &&
       settingsContent.includes('Account &amp; authentication data (Supabase)') &&
-      settingsContent.includes('Shared Noodles (Cloudflare)') &&
+      settingsContent.includes('Shared Chats (Cloudflare)') &&
       settingsContent.includes('Regular chats (Browser localStorage)') &&
       settingsContent.includes('Incognito chats (Browser localStorage)') &&
       settingsContent.includes('does not protect data against malicious browser extensions, XSS, or compromise of the local browser or device') &&
@@ -2420,7 +2464,7 @@ async function runAuthAndDatabaseTests() {
     assert(
       disclosuresAccurate,
       'H-5 Regression 8C: Privacy Disclosures Accurately Reflect Storage & Browser Threat Model',
-      'AboutModal and SettingsModal accurately document Supabase auth/account data, Cloudflare Shared Noodles, browser localStorage regular/incognito chats, and browser-compromise limits.'
+      'AboutModal and SettingsModal accurately document Supabase auth/account data, Cloudflare Shared Chats, browser localStorage regular/incognito chats, and browser-compromise limits.'
     );
   } finally {
     globalThis.fetch = origFetch;
@@ -2430,6 +2474,499 @@ async function runAuthAndDatabaseTests() {
       delete (globalThis as Record<string, unknown>).localStorage;
     }
   }
+
+  // =========================================================================
+  // 25. CodeQL Client URL Validation & Clear-Text Logging Regression Suite
+  // =========================================================================
+  console.log('\n--- 25. CodeQL Client URL Validation & Log Sanitization Tests ---');
+
+  // 25.1 safeUrl & extractShareIdFromInput cover legitimate, malformed, protocol, userinfo & edge cases [Commented by: Google AI Studio on 30/11/2026 17:18]
+  const safeUrlChecks =
+    safeUrl('https://nanobot.app/docs') === 'https://nanobot.app/docs' &&
+    safeUrl('example.com/path') === 'https://example.com/path' &&
+    safeUrl('javascript:alert(1)') === '' &&
+    safeUrl('data:text/html,<script>alert(1)</script>') === '' &&
+    safeUrl('vbscript:msgbox(1)') === '' &&
+    safeUrl('https://user:pass@evil.com/steal') === '' &&
+    safeUrl('https://localhost@evil.com/') === '' &&
+    safeUrl('https://example.com\nHost:evil.com') === '';
+
+  const shareUrlChecks =
+    extractShareIdFromInput('https://nanobot.app/?share=abc_123').shareId === 'abc_123' &&
+    extractShareIdFromInput('https://nanobot.app/shares/xyz-9', 'https://nanobot.app').shareId === 'xyz-9' &&
+    extractShareIdFromInput('/shares/rel-77').shareId === 'rel-77' &&
+    extractShareIdFromInput('plain-share-id-42').shareId === 'plain-share-id-42' &&
+    extractShareIdFromInput('https://evil.com/shares/xyz-9', 'https://nanobot.app').shareId === null &&
+    extractShareIdFromInput('https://nanobot.app.evil.com/shares/xyz-9', 'https://nanobot.app').shareId === null &&
+    extractShareIdFromInput('//evil.com/shares/xyz-9', 'https://nanobot.app').shareId === null &&
+    extractShareIdFromInput('https://user:pass@nanobot.app/?share=abc').shareId === null &&
+    extractShareIdFromInput('javascript://comment%0aalert(1)').shareId === null &&
+    extractShareIdFromInput('https://evil.com/?next=share=fake').shareId === null;
+
+  assert(
+    safeUrlChecks && shareUrlChecks,
+    'Client URL Helpers Reject Unsafe Schemes, User-Info, Third-Party /shares Paths & Deceptive Formats',
+    'safeUrl and extractShareIdFromInput handle legitimate URLs and relative/same-origin /shares/<id> paths while blocking third-party path spoofs, javascript/data schemes, and userinfo.'
+  );
+
+  // 25.2 Decryption & client console logs never leak password secrets, ciphertexts, or raw exception messages [Commented by: Google AI Studio on 30/11/2026 17:54]
+  const capturedClientLogs: string[] = [];
+  const origClientWarn = console.warn;
+  const origClientError = console.error;
+  console.warn = (...args: unknown[]) => {
+    capturedClientLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+  };
+  console.error = (...args: unknown[]) => {
+    capturedClientLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+  };
+  try {
+    const wrongSalt = generateSalt();
+    const rightKey = await deriveKeyFromPassword('SuperSecretPassword#99', wrongSalt);
+    const wrongKey = await deriveKeyFromPassword('WrongPassword#11', wrongSalt);
+    const cipherPayload = await encryptText('sk-or-top-secret-api-key', rightKey, wrongSalt);
+    const [, ivPart, ctPart] = cipherPayload.split(':');
+    await decryptData(ctPart, ivPart, wrongKey).catch(() => {});
+    await restoreActiveSession('SuperSecretPassword#99').catch(() => {});
+  } finally {
+    console.warn = origClientWarn;
+    console.error = origClientError;
+  }
+
+  const clientLogText = capturedClientLogs.join('\n');
+  const settingsModalContent = fs.readFileSync(path.resolve(process.cwd(), 'src/components/SettingsModal.tsx'), 'utf8');
+  const indexedDbContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/indexedDb.ts'), 'utf8');
+  const fileReaderContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/fileReader.ts'), 'utf8');
+  const r2Content = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/r2.ts'), 'utf8');
+  const markdownContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/markdown.ts'), 'utf8');
+  const cleanClientLoggingStatic =
+    !settingsModalContent.includes("console.error('Supabase profile update failed:', updateErr.message)") &&
+    !appContent.includes("console.error('JSON chat export failed:', e)") &&
+    !appContent.includes("console.warn('Share chat notice:', message)") &&
+    !appContent.includes("console.warn('Failed to load shared chat:', message)") &&
+    !appContent.includes("console.error('Error analyzing file:', err)") &&
+    !appContent.includes("console.warn('IndexedDB saveOriginalFile error:', err)") &&
+    !indexedDbContent.includes('errorMessage, error') &&
+    !indexedDbContent.includes("console.warn('IndexedDB open error during save:', error)") &&
+    !fileReaderContent.includes("console.warn('PDF client extraction note:', e)") &&
+    !fileReaderContent.includes("console.warn('Office extraction note:', e)") &&
+    !fileReaderContent.includes("console.warn('File reading error:', err)") &&
+    !r2Content.includes("console.warn('R2 upload note: Using client-side archive buffer', err)") &&
+    !r2Content.includes("console.warn('R2 fetch note: Falling back to local archive buffer', err)") &&
+    !markdownContent.includes("console.error('KaTeX rendering error:', e)") &&
+    !markdownContent.includes("console.error('Error in markdownToHtml:', error)") &&
+    !fs.existsSync(path.resolve(process.cwd(), 'bun.lock'));
+
+  assert(
+    capturedClientLogs.length >= 1 &&
+      !clientLogText.includes('SuperSecretPassword#99') &&
+      !clientLogText.includes('WrongPassword#11') &&
+      !clientLogText.includes('sk-or-top-secret-api-key') &&
+      !clientLogText.includes('Unable to decrypt data') &&
+      cleanClientLoggingStatic,
+    'Client Crypto, App & Library Logs Emit Safe Classifications Without Secrets or Raw Messages',
+    'Client modules log only exception classes / error codes without raw error objects or .message values, and redundant bun.lock is absent.'
+  );
+
+  // =========================================================================
+  // 26. UI Polish, Multi-Window Sync, Rebrand, AI Naming & Credits Regression
+  // =========================================================================
+  console.log('\n--- 26. Multi-Window Sync, Complete Chat Rebrand, AI Naming & OpenRouter Credits ---');
+
+  // 26.1 Simultaneous two-window local chat upsert & merge never drops either window's chat [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const origLsDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const twoWinMap = new Map<string, string>();
+  const twoWinStorage: Storage = {
+    get length() { return twoWinMap.size; },
+    clear() { twoWinMap.clear(); },
+    getItem(k: string) { return twoWinMap.has(k) ? twoWinMap.get(k)! : null; },
+    key(i: number) { return Array.from(twoWinMap.keys())[i] ?? null; },
+    removeItem(k: string) { twoWinMap.delete(k); },
+    setItem(k: string, v: string) { twoWinMap.set(k, String(v)); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: twoWinStorage, configurable: true, writable: true });
+  try {
+    const winSalt = generateSalt();
+    const winKey = await deriveKeyFromPassword('TwoWinPass#2026', winSalt);
+    const winUser = 'user-two-win';
+    const chatWinA = {
+      id: 'win-a-uuid-1',
+      title: 'Window A Chat',
+      mode: 'chat' as const,
+      messages: [{ role: 'user' as const, content: 'Hello from Window A' }],
+      pinned: false,
+      updated: 1732950000100,
+    };
+    const chatWinB = {
+      id: 'win-b-uuid-2',
+      title: 'Window B Agent',
+      mode: 'agent' as const,
+      messages: [{ role: 'user' as const, content: 'Hello from Window B' }],
+      pinned: false,
+      updated: 1732950000200,
+    };
+
+    const [resA, resB] = await Promise.all([
+      upsertRegularChatLocally(chatWinA, { userId: winUser, cryptoKey: winKey, salt: winSalt }),
+      upsertRegularChatLocally(chatWinB, { userId: winUser, cryptoKey: winKey, salt: winSalt }),
+    ]);
+    const finalMerged = await loadRegularChatsLocally({ userId: winUser, cryptoKey: winKey, salt: winSalt });
+    const mergedIncResA = upsertIncognitoChatLocally({ ...chatWinA, id: 'inc-win-a', mode: 'voice' });
+    const mergedIncResB = upsertIncognitoChatLocally({ ...chatWinB, id: 'inc-win-b', mode: 'chat' });
+    const mergedBoth = mergeLocalChatLists([chatWinA], [chatWinB]);
+
+    assert(
+      resA.success &&
+        resB.success &&
+        finalMerged.chats.length === 2 &&
+        finalMerged.chats.some((c) => c.id === 'win-a-uuid-1' && c.mode === 'chat') &&
+        finalMerged.chats.some((c) => c.id === 'win-b-uuid-2' && c.mode === 'agent') &&
+        mergedIncResA.success &&
+        mergedIncResB.success &&
+        loadIncognitoChatsLocally().chats.length === 2 &&
+        mergedBoth.length === 2 &&
+        appContent.includes('BroadcastChannel') &&
+        appContent.includes("window.addEventListener('storage', handleStorage)"),
+      '26.1 Simultaneous Two-Window Chat Upsert & Cross-Tab Synchronization',
+      'Serialized read-merge-write upserts preserve concurrent regular and incognito chats across both windows without dropping either.'
+    );
+
+    // 26.2 OpenRouter Credits Used local persistence & 00:00 UTC automatic rollover reset [Commented by: Google AI Studio on 30/11/2026 17:30]
+    const beforeMidnight = new Date('2026-11-30T23:59:50.000Z');
+    const afterMidnight = new Date('2026-12-01T00:00:05.000Z');
+    const winBefore = getOpenRouterUtcResetWindow(beforeMidnight);
+    const winAfter = getOpenRouterUtcResetWindow(afterMidnight);
+    saveOpenRouterCreditsLocally(winUser, 0, winBefore.usageDateUtc);
+    incrementOpenRouterCreditsLocally(winUser, 1, beforeMidnight); // chat turn
+    incrementOpenRouterCreditsLocally(winUser, 1, beforeMidnight); // nemotron title naming
+    incrementOpenRouterCreditsLocally(winUser, 2, beforeMidnight); // voice turn (Nemotron + Fish TTS)
+    const countBeforeReset = loadOpenRouterCreditsLocally(winUser, beforeMidnight);
+    const countAfterUtcReset = loadOpenRouterCreditsLocally(winUser, afterMidnight);
+
+    assert(
+      winBefore.usageDateUtc === '2026-11-30' &&
+        winAfter.usageDateUtc === '2026-12-01' &&
+        countBeforeReset.creditsUsed === 4 &&
+        countAfterUtcReset.creditsUsed === 0 &&
+        countAfterUtcReset.usageDateUtc === '2026-12-01',
+      '26.2 OpenRouter Credits Counter (1+1+2=4) & 00:00 UTC Reset',
+      'Credits accumulate accurately (4 across chat, naming, and voice) and automatically reset to 0 when 00:00 UTC hits.'
+    );
+  } finally {
+    if (origLsDesc) {
+      Object.defineProperty(globalThis, 'localStorage', origLsDesc);
+    } else {
+      delete (globalThis as Record<string, unknown>).localStorage;
+    }
+  }
+
+  // 26.3 Complete Chat rebrand, UI contracts, AI naming & zero .txt export buttons [Commented by: Google AI Studio on 30/11/2026 17:37]
+  const legacyBrandToken = 'noo' + 'dle';
+  const srcDir = path.resolve(process.cwd(), 'src');
+  const collectFiles = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...collectFiles(full));
+      else if (/\.(ts|tsx)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  const zeroLegacyTermInSrc = collectFiles(srcDir).every(
+    (f) => !fs.readFileSync(f, 'utf8').toLowerCase().includes(legacyBrandToken)
+  );
+  const zeroLegacyTermInWorkerAndSql =
+    !workerIndexSql.toLowerCase().includes(legacyBrandToken) &&
+    !schemaSql.toLowerCase().includes(legacyBrandToken);
+
+  const scrollAndExportContracts =
+    appContent.includes('maxScrollTop = Math.max(0, scrollHeight - clientHeight)') &&
+    appContent.includes('scrollUpThreshold') &&
+    appContent.includes('bottomSnapThreshold') &&
+    appContent.includes('Cannot export: the active chat is empty.') &&
+    !appContent.includes('Export as TXT') &&
+    !appContent.includes('exportChatAsTxt');
+
+  const uiAndNamingContracts =
+    appContent.includes('hidden group-hover:flex') &&
+    appContent.includes('group-hover:hidden') &&
+    appContent.includes("getChatDisplayModeLabel") &&
+    appContent.includes("reasoning: { enabled: false }") &&
+    appContent.includes("nvidia/nemotron-3.5-super-vl:free") &&
+    appContent.includes('nanobot is AI and may make mistakes') &&
+    appContent.includes('Clear History') &&
+    !appContent.includes('Clear Chat History') &&
+    appContent.includes('Openrouter Credits Used: {openRouterCreditsUsed}') &&
+    appContent.includes('accent-btn') &&
+    appContent.includes('onRequestDispatched: recordOpenRouterRequest');
+
+  assert(
+    zeroLegacyTermInSrc && zeroLegacyTermInWorkerAndSql && scrollAndExportContracts && uiAndNamingContracts,
+    '26.3 Complete Chat Rebrand, Scroll/Export Contracts, Hover Tags, AI Naming & Sidebar UI',
+    'All src/worker/supabase files have 0 legacy brand references; scroll precision, export validation, hover-only actions, non-hover accent tags, Nemotron naming, disclaimer, Clear History, and Openrouter Credits Used box verified.'
+  );
+
+  // =========================================================================
+  // 27. Phase 1 Production Readiness Remediation Verification [Commented by: Google AI Studio on 03/12/2026 15:25]
+  // =========================================================================
+  console.log('\n--- 27. Phase 1 Production Readiness Remediation Tests ---');
+
+  // 27.1 Exposed development prompt files removed while favicon preserved
+  const aistudioPublicDir = path.resolve(process.cwd(), 'public/assets/aistudio');
+  const promptFile1 = path.join(aistudioPublicDir, 'Paste_November_28__2026_-_8_01PM_4904807a');
+  const promptFile2 = path.join(aistudioPublicDir, 'Paste_November_28__2026_-_8_12PM_4904807a');
+  const faviconFile = path.join(aistudioPublicDir, 'favicon_a85ae92d.png');
+  assert(
+    !fs.existsSync(promptFile1) && !fs.existsSync(promptFile2) && fs.existsSync(faviconFile),
+    '27.1 Accidentally Exposed Prompt Files Removed & Favicon Preserved',
+    'Duplicate AI Studio prompt pastes are removed from public/assets/aistudio/ while favicon_a85ae92d.png remains intact.'
+  );
+
+  // 27.2 Active supabase/migrations/ files have unique version prefixes and no destructive DROP COLUMN email
+  const migrationsDir = path.resolve(process.cwd(), 'supabase/migrations');
+  const activeMigrationFiles = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+  const activePrefixes = activeMigrationFiles.map((f) => f.split('_')[0]);
+  const uniquePrefixes = new Set(activePrefixes);
+  const noDestructiveDropInActiveMigrations = activeMigrationFiles.every(
+    (f) => !fs.readFileSync(path.join(migrationsDir, f), 'utf8').includes('DROP COLUMN email')
+  );
+  const manualReadmeExists = fs.existsSync(path.resolve(process.cwd(), 'supabase/manual-migrations/README.md'));
+  assert(
+    activeMigrationFiles.length >= 3 &&
+      uniquePrefixes.size === activePrefixes.length &&
+      noDestructiveDropInActiveMigrations &&
+      manualReadmeExists,
+    '27.2 Active Migrations Have Unique Versions & Destructive Proposal Is Manual-Only',
+    `Active migrations (${activeMigrationFiles.join(', ')}) have unique version prefixes and exclude destructive DROP COLUMN email.`
+  );
+
+  // 27.3–27.8 Credential Decryption Failure Handling & Provider / Overwrite Guards
+  const {
+    restoreActiveSession: restoreWithClient,
+    unlockProfileCredentials: unlockWithClient,
+    decryptProfileCredentials,
+    updateUserProfileInSupabase,
+  } = await import('../src/lib/supabase');
+  const { performDynamicSearch, runDeepResearch, extractUrlsWithTavily } = await import('../src/lib/tavily');
+  const { synthesizeFishSpeech } = await import('../src/lib/voice');
+
+  const p1Salt = generateSalt();
+  const p1Key = await deriveKeyFromPassword('CorrectEncPass#42', p1Salt);
+  const p1EncOr = await encryptText('sk-or-v1-real-secret-key', p1Key, p1Salt);
+  const p1EncTv = await encryptText('tvly-real-secret-key', p1Key, p1Salt);
+  const p1EncInst = await encryptText('Always cite primary sources.', p1Key, p1Salt);
+
+  const p1MockSession = {
+    access_token: 'p1-access-tok',
+    refresh_token: 'p1-refresh-tok',
+    user: { id: 'p1-user-1', email: 'rand@nanobot.internal' },
+  };
+  const p1ProfileRow = {
+    id: 'p1-user-1',
+    username: 'PhaseOneUser',
+    auth_email: 'rand@nanobot.internal',
+    openrouter_key: p1EncOr,
+    tavily_key: p1EncTv,
+    ai_instructions: p1EncInst,
+    model_training: true,
+    plugins_connected: {},
+    salt: p1Salt,
+    theme: 'Neon Black',
+  };
+
+  // 27.3 Successful credential decryption across signInWithUsername, restoreActiveSession, and unlockProfileCredentials
+  const p1ValidClient = createMockSupabase({
+    initialSession: p1MockSession,
+    rpcHandler: async () => ({ data: 'rand@nanobot.internal', error: null }),
+    signInWithPasswordHandler: async () => ({
+      data: { user: p1MockSession.user, session: p1MockSession },
+      error: null,
+    }),
+    selectProfileResult: { data: p1ProfileRow, error: null },
+  });
+
+  const p1SignInOk = await signInWithClient('PhaseOneUser', 'CorrectEncPass#42', p1ValidClient);
+  const p1RestoreOk = await restoreWithClient('CorrectEncPass#42', p1ValidClient);
+  const p1UnlockOk = await unlockWithClient('p1-user-1', 'CorrectEncPass#42', p1ValidClient);
+
+  assert(
+    p1SignInOk.user.openrouter_key === 'sk-or-v1-real-secret-key' &&
+      p1SignInOk.user.tavily_key === 'tvly-real-secret-key' &&
+      p1SignInOk.user.ai_instructions === 'Always cite primary sources.' &&
+      p1SignInOk.user.credential_status?.state === 'unlocked' &&
+      p1RestoreOk.user?.openrouter_key === 'sk-or-v1-real-secret-key' &&
+      p1RestoreOk.user?.credential_status?.state === 'unlocked' &&
+      p1UnlockOk.unlocked === true &&
+      p1UnlockOk.user?.openrouter_key === 'sk-or-v1-real-secret-key',
+    '27.3 Successful Credential Decryption on Sign-In, Restore & Unlock',
+    'Correct password cleanly decrypts OpenRouter key, Tavily key, and AI instructions with credential_status=unlocked.'
+  );
+
+  // 27.4 Incorrect password / invalid derived key preserves session without exposing ciphertext
+  const origWarn27 = console.warn;
+  const origErr27 = console.error;
+  console.warn = () => {};
+  console.error = () => {};
+  let p1WrongSignIn: Awaited<ReturnType<typeof signInWithClient>>;
+  let p1WrongRestore: Awaited<ReturnType<typeof restoreWithClient>>;
+  let p1WrongUnlock: Awaited<ReturnType<typeof unlockWithClient>>;
+  let p1CorruptRes: Awaited<ReturnType<typeof decryptProfileCredentials>>;
+  let p1BadSaltRes: Awaited<ReturnType<typeof decryptProfileCredentials>>;
+  try {
+    p1WrongSignIn = await signInWithClient('PhaseOneUser', 'DifferentLoginPass#99', p1ValidClient);
+    p1WrongRestore = await restoreWithClient('DifferentLoginPass#99', p1ValidClient);
+    p1WrongUnlock = await unlockWithClient('p1-user-1', 'DifferentLoginPass#99', p1ValidClient);
+
+    // 27.5 Corrupted encrypted credential data & invalid salt
+    p1CorruptRes = await decryptProfileCredentials(
+      {
+        openrouter_key: 'enc:badiv:corruptedcipher',
+        tavily_key: 'enc:malformedonlytwo',
+        ai_instructions: 'enc:aaaa:bbbb',
+        salt: p1Salt,
+      },
+      'CorrectEncPass#42'
+    );
+    p1BadSaltRes = await decryptProfileCredentials(
+      {
+        openrouter_key: p1EncOr,
+        tavily_key: p1EncTv,
+        ai_instructions: p1EncInst,
+        salt: '%%%invalid-base64%%%',
+      },
+      'CorrectEncPass#42'
+    );
+  } finally {
+    console.warn = origWarn27;
+    console.error = origErr27;
+  }
+
+  assert(
+    Boolean(p1WrongSignIn.session) &&
+      p1WrongSignIn.user.openrouter_key === '' &&
+      p1WrongSignIn.user.tavily_key === '' &&
+      p1WrongSignIn.user.ai_instructions === '' &&
+      p1WrongSignIn.user.credential_status?.state === 'decryption_failed' &&
+      p1WrongSignIn.user.credential_status?.openrouterLocked === true &&
+      p1WrongSignIn.user.credential_status?.tavilyLocked === true &&
+      p1WrongSignIn.user.credential_status?.instructionsLocked === true &&
+      Boolean(p1WrongSignIn.user.credential_status?.message) &&
+      Boolean(p1WrongRestore.session) &&
+      p1WrongRestore.user?.openrouter_key === '' &&
+      p1WrongRestore.user?.tavily_key === '' &&
+      p1WrongRestore.user?.ai_instructions === '' &&
+      p1WrongRestore.user?.credential_status?.state === 'decryption_failed' &&
+      p1WrongUnlock.unlocked === false &&
+      p1WrongUnlock.user?.openrouter_key === '' &&
+      p1WrongUnlock.user?.credential_status?.state === 'decryption_failed',
+    '27.4 Wrong Password Fails Closed Without Ciphertext Leakage While Preserving Session',
+    'Incorrect encryption password returns empty usable credentials, preserves auth session, sets decryption_failed status, and surfaces recovery message.'
+  );
+
+  assert(
+    p1CorruptRes.openrouter_key === '' &&
+      p1CorruptRes.tavily_key === '' &&
+      p1CorruptRes.ai_instructions === '' &&
+      p1CorruptRes.credential_status.state === 'decryption_failed' &&
+      p1CorruptRes.credential_status.openrouterLocked === true &&
+      p1CorruptRes.credential_status.tavilyLocked === true &&
+      p1CorruptRes.credential_status.instructionsLocked === true &&
+      p1BadSaltRes.openrouter_key === '' &&
+      p1BadSaltRes.tavily_key === '' &&
+      p1BadSaltRes.ai_instructions === '' &&
+      p1BadSaltRes.credential_status.state === 'decryption_failed',
+    '27.5 Corrupted Ciphertext & Invalid Salt Fail Closed Without Exposing Ciphertext',
+    'Corrupted encrypted credential tokens and invalid salt fail closed with locked flags and never return enc: strings.'
+  );
+
+  // 27.6 Session restoration without an available password-derived key
+  const p1NoPasswordRestore = await restoreWithClient(undefined, p1ValidClient);
+  assert(
+    Boolean(p1NoPasswordRestore.session) &&
+      p1NoPasswordRestore.user?.openrouter_key === '' &&
+      p1NoPasswordRestore.user?.tavily_key === '' &&
+      p1NoPasswordRestore.user?.ai_instructions === '' &&
+      p1NoPasswordRestore.user?.credential_status?.state === 'locked' &&
+      p1NoPasswordRestore.user?.credential_status?.openrouterLocked === true &&
+      p1NoPasswordRestore.user?.credential_status?.tavilyLocked === true &&
+      p1NoPasswordRestore.user?.credential_status?.instructionsLocked === true &&
+      Boolean(p1NoPasswordRestore.user?.credential_status?.message),
+    '27.6 Session Restore Without Password Locks Credentials Without Leaking Ciphertext',
+    'Restoring an active session without a password preserves session while keeping encrypted credentials empty and marked locked.'
+  );
+
+  // 27.7 Ciphertext never reaches API-provider requests (runtime + static provider guards)
+  let providerFetchCalled = false;
+  const origFetch27 = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    providerFetchCalled = true;
+    throw new Error('Provider fetch must not be invoked with enc: ciphertext');
+  }) as typeof fetch;
+  let deepResearchBlocked = false;
+  let speechBlocked = false;
+  let searchResCipher: Awaited<ReturnType<typeof performDynamicSearch>>;
+  let extractResCipher: Awaited<ReturnType<typeof extractUrlsWithTavily>>;
+  try {
+    searchResCipher = await performDynamicSearch('test query', p1EncTv);
+    extractResCipher = await extractUrlsWithTavily(['https://example.com'], p1EncTv);
+    try {
+      await runDeepResearch('test query', 'mini', p1EncTv);
+    } catch {
+      deepResearchBlocked = true;
+    }
+    try {
+      await synthesizeFishSpeech({
+        openrouterKey: p1EncOr,
+        text: 'Hello',
+        voiceId: 'random',
+        modelTrainingEnabled: false,
+      });
+    } catch {
+      speechBlocked = true;
+    }
+  } finally {
+    globalThis.fetch = origFetch27;
+  }
+
+  const appHasProviderGuards =
+    appContent.includes('isOrLocked') &&
+    appContent.includes('safeTvKey') &&
+    appContent.includes("instructionsLocked || rawInstructions.trim().startsWith('enc:')") &&
+    appContent.includes("if (!orKey || orKey.trim().startsWith('enc:'))") &&
+    appContent.includes("if (!apiKey || apiKey.trim().startsWith('enc:'))");
+
+  assert(
+    !providerFetchCalled &&
+      searchResCipher.rawResults.length === 0 &&
+      extractResCipher.length === 0 &&
+      deepResearchBlocked &&
+      speechBlocked &&
+      appHasProviderGuards,
+    '27.7 Encrypted Ciphertext Never Reaches AI or Search Providers',
+    'OpenRouter, Fish Audio TTS, and Tavily clients plus App.tsx call sites refuse enc: ciphertext and locked credentials before any network call.'
+  );
+
+  // 27.8 Failed decryption / locked state never overwrites stored credentials
+  let rejectedCipherSave = false;
+  try {
+    await updateUserProfileInSupabase('p1-user-1', { openrouter_key: p1EncOr }, 'CorrectEncPass#42', p1Salt);
+  } catch {
+    rejectedCipherSave = true;
+  }
+  const settingsOverwriteGuards =
+    settingsContent.includes('const shouldUpdateOpenRouter = !(openrouterWasLocked && trimmedOr === \'\');') &&
+    settingsContent.includes('const shouldUpdateTavily = !(tavilyWasLocked && trimmedTv === \'\');') &&
+    settingsContent.includes('const shouldUpdateInstructions = !(instructionsWasLocked && trimmedInst === \'\');') &&
+    settingsContent.includes('if (shouldUpdateOpenRouter && encryptedOr)') &&
+    settingsContent.includes('if (shouldUpdateTavily && encryptedTv)') &&
+    settingsContent.includes('if (shouldUpdateInstructions)') &&
+    settingsContent.includes('if (user.credential_status?.instructionsLocked && !customInstructions.trim())') &&
+    settingsContent.includes('handleUnlockCredentials');
+
+  assert(
+    rejectedCipherSave && settingsOverwriteGuards,
+    '27.8 Locked or Failed Credentials Never Overwrite Stored Encrypted DB Values',
+    'updateUserProfileInSupabase rejects enc: ciphertext and SettingsModal omits untouched locked columns from Supabase updates.'
+  );
 
   console.log('\n============================================================');
   console.log(`ALL VERIFICATION CHECKS COMPLETE: ${passCount}/${totalCount} TESTS PASSED`);

@@ -32,14 +32,21 @@ import { deriveKeyFromPassword } from './lib/crypto';
 import { analyzeFileWithScript, ProcessedFile } from './lib/fileReader';
 import { performDynamicSearch, runDeepResearch, extractUrlsWithTavily } from './lib/tavily';
 import { markdownToHtml, escapeHtml, safeUrl } from './lib/markdown';
-// Imported Cloudflare Worker client for shared noodles, MCP add-ons, and user preferences (regular D1 chat endpoints removed) [Commented by: Google AI Studio on 28/11/2026 07:32]
+// Imported Cloudflare Worker client for shared chats, MCP add-ons, credits tracking, and user preferences (regular D1 chat endpoints removed) [Commented by: Google AI Studio on 30/11/2026 17:30]
 import { workerClient, WorkerMessage, WorkerFileOutput } from './lib/workerClient';
-// Imported browser-local storage manager for regular chats, dedicated incognito chats, and local file outputs [Commented by: Google AI Studio on 28/11/2026 07:32]
+// Imported browser-local storage manager for regular chats, dedicated incognito chats, atomic two-window sync, OpenRouter credits, and local file outputs [Commented by: Google AI Studio on 30/11/2026 17:30]
 import {
-  saveRegularChatsLocally,
   loadRegularChatsLocally,
-  saveIncognitoChatsLocally,
   loadIncognitoChatsLocally,
+  upsertRegularChatLocally,
+  upsertIncognitoChatLocally,
+  mutateRegularChatsLocally,
+  mutateIncognitoChatsLocally,
+  mergeLocalChatLists,
+  loadOpenRouterCreditsLocally,
+  saveOpenRouterCreditsLocally,
+  incrementOpenRouterCreditsLocally,
+  getOpenRouterUtcResetWindow,
   setIncognitoModeFlagLocally,
   getIncognitoModeFlagLocally,
   clearIncognitoHistoryLocally,
@@ -56,15 +63,15 @@ import {
   clearAllOriginalFiles,
 } from './lib/indexedDb';
 
-// Replaced legacy PDF export import with client-side JSON chat backup exporter [Commented by: Google AI Studio at 22/11/2026 14:33]
-import { exportNoodleAsJson, ExportFileOutput } from './lib/jsonExport';
-// Pure sharing helpers for snapshot sanitization, URL extraction, clipboard copy, and independent forking [Commented by: Google AI Studio at 24/11/2026 17:13]
+// Client-side JSON chat backup exporter [Commented by: Google AI Studio on 30/11/2026 17:30]
+import { exportChatAsJson, ExportFileOutput } from './lib/jsonExport';
+// Pure sharing helpers for snapshot sanitization, URL extraction, clipboard copy, and independent forking [Commented by: Google AI Studio on 30/11/2026 17:30]
 import {
   buildShareSnapshotMessages,
   copyTextToClipboard,
   createForkedChatSession,
   extractShareIdFromInput,
-  SHARED_NOODLE_PRIVACY_DISCLOSURE,
+  SHARED_CHAT_PRIVACY_DISCLOSURE,
 } from './lib/shareUtils';
 
 interface ChatMessage {
@@ -84,6 +91,7 @@ interface ChatSession {
   messages: ChatMessage[];
   pinned: boolean;
   updated: number;
+  mode?: 'chat' | 'agent' | 'voice'; // Creation mode tag rendered in sidebar when not hovered [Commented by: Google AI Studio on 30/11/2026 17:30]
   shareId?: string; // Stored Cloudflare D1 share snapshot ID to update snapshot under identical URL [Commented by: Google AI Studio on 28/10/2026 11:38 PM]
 }
 
@@ -127,7 +135,7 @@ function interpretOpenRouterError(status: number, rawBodyText: string): string {
   return `OpenRouter returned an error (HTTP ${status}). Please check your connection and API key.`;
 }
 
-// Visual search query highlighter for sidebar noodle titles [Commented by: Google AI Studio on 29/10/2026 04:00 PM]
+// Visual search query highlighter for sidebar chat titles [Commented by: Google AI Studio on 30/11/2026 17:30]
 function highlightSearchMatch(title: string, query: string): React.ReactNode {
   const trimmed = query.trim();
   if (!trimmed) return title;
@@ -153,6 +161,56 @@ function highlightSearchMatch(title: string, query: string): React.ReactNode {
   );
 }
 
+// Collision-resistant local chat identifier generator preventing cross-window ID collisions [Commented by: Google AI Studio on 30/11/2026 17:30]
+function createUniqueChatId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `chat_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Resolves canonical creation mode label ('Chat' | 'Agent' | 'Voice') for sidebar badge display [Commented by: Google AI Studio on 30/11/2026 17:30]
+function getChatDisplayModeLabel(chat: ChatSession): 'Chat' | 'Agent' | 'Voice' {
+  if (chat.mode === 'voice') return 'Voice';
+  if (chat.mode === 'agent') return 'Agent';
+  if (chat.mode === 'chat') return 'Chat';
+  const hasVoiceMessage = chat.messages?.some(
+    (m) => m.metadata?.mode === 'voice' || m.metadata?.composerMode === 'voice'
+  );
+  return hasVoiceMessage ? 'Voice' : 'Chat';
+}
+
+// Extracts clean plain text from user content and sanitizes AI-generated chat titles [Commented by: Google AI Studio on 30/11/2026 17:30]
+function extractMessageTextForNaming(content: ChatMessage['content'], fallbackText = ''): string {
+  const raw =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+      ? content.find((c) => c.type === 'text')?.text || ''
+      : '';
+  const cleaned = raw
+    .replace(/\[Uploaded File:[\s\S]*?\]/gi, '')
+    .replace(/\[Reader Script for [\s\S]*?```[\s\S]*?```/gi, '')
+    .replace(/\[Extracted File Contents \/ Data Preview\]:[\s\S]*/gi, '')
+    .replace(/\[Preserved AI Output for file:[\s\S]*/gi, '')
+    .trim();
+  return cleaned || fallbackText || 'New Chat';
+}
+
+function sanitizeAiGeneratedChatTitle(rawTitle: string): string {
+  const firstNonEmptyLine =
+    rawTitle
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) || '';
+  return firstNonEmptyLine
+    .replace(/^(title|chat title|chat name|name)\s*:\s*/i, '')
+    .replace(/^["'`*#_\-–—\s]+|["'`*._\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 50)
+    .trim();
+}
+
 export default function App() {
   // Session & Auth State
   // Removed top notification toastNotice state entirely per user request [Commented by: Google AI Studio on 30/10/2026 11:00 PM]
@@ -165,9 +223,9 @@ export default function App() {
   // Restore Incognito mode flag strictly from browser localStorage across page refreshes [Commented by: Google AI Studio on 28/11/2026 07:32]
   const [isIncognito, setIsIncognito] = useState<boolean>(() => getIncognitoModeFlagLocally());
 
-  // States for top-right three-dot menus and URL modal [Commented by: Google AI Studio on 28/10/2026 11:38 PM]
-  const [isNewNoodleMenuOpen, setIsNewNoodleMenuOpen] = useState(false);
-  const [isRunningNoodleMenuOpen, setIsRunningNoodleMenuOpen] = useState(false);
+  // States for top-right three-dot menus and URL modal [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const [isNewChatMenuOpen, setIsNewChatMenuOpen] = useState(false);
+  const [isRunningChatMenuOpen, setIsRunningChatMenuOpen] = useState(false);
   const [isProvideUrlModalOpen, setIsProvideUrlModalOpen] = useState(false);
   const [provideUrlInput, setProvideUrlInput] = useState('');
   const [isImportingUrl, setIsImportingUrl] = useState(false);
@@ -218,12 +276,21 @@ export default function App() {
   incognitoChatsRef.current = incognitoChats;
   const [isRegularHistoryLocked, setIsRegularHistoryLocked] = useState<boolean>(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const activeChatIdRef = useRef<string | null>(null);
+  activeChatIdRef.current = activeChatId;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // Added history search query state for filtering chat sessions by title [Commented by: Google AI Studio on 17/10/2026 02:45 PM]
   const [historySearchQuery, setHistorySearchQuery] = useState<string>('');
   const [inputText, setInputText] = useState('');
   const [attachments, setAttachments] = useState<ProcessedFile[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
+  const isGeneratingRef = useRef<boolean>(false);
+  isGeneratingRef.current = isGenerating;
+  // Daily OpenRouter request counter synced across windows and auto-reset at 00:00 UTC [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const [openRouterCreditsUsed, setOpenRouterCreditsUsed] = useState<number>(
+    () => loadOpenRouterCreditsLocally(null).creditsUsed
+  );
+  const broadcastSyncRef = useRef<BroadcastChannel | null>(null);
   const [currentStatus, setCurrentStatus] = useState<string | null>(null);
   const [currentReasoning, setCurrentReasoning] = useState<string>('');
   // Inline reasoning accordion lifecycle: Thinking ▼ while thinking, auto-closes to Thinking ▲ when answer streams [Commented by: Google AI Studio on 30/10/2026 11:00 PM]
@@ -441,6 +508,13 @@ export default function App() {
       if (res.user) {
         setCurrentUser(res.user);
         if (res.user.theme) setTheme(res.user.theme);
+        // Surface clear lock/recovery guidance when restored session has locked or failed credentials [Commented by: Google AI Studio on 03/12/2026 15:22]
+        if (res.user.credential_status && res.user.credential_status.state !== 'unlocked') {
+          setHistoryNotice(
+            res.user.credential_status.message ||
+              'Session restored, but your encrypted credentials are locked. Open Settings > Account and enter your password to unlock.'
+          );
+        }
       }
     });
 
@@ -489,65 +563,55 @@ export default function App() {
     };
   }, []);
 
-  // Persist regular or incognito chats strictly to browser localStorage; fail closed when locked and never fall back to cloud storage [Commented by: Google AI Studio on 28/11/2026 07:32]
-  const persistChatsList = async (
-    nextList: ChatSession[],
-    opts?: {
-      incognito?: boolean;
-      key?: CryptoKey | null;
-      user?: UserProfile | null;
-      keepInMemoryOnError?: boolean;
-    }
-  ): Promise<boolean> => {
-    const targetIncognito = opts?.incognito ?? isIncognito;
-    if (targetIncognito) {
-      const saveRes = saveIncognitoChatsLocally(nextList);
-      if (!saveRes.success) {
-        setQuotaErrorNotice(saveRes.error || 'Unable to save incognito chats in browser localStorage.');
-        if (opts?.keepInMemoryOnError) {
-          incognitoChatsRef.current = nextList;
-          setIncognitoChats(nextList);
-        }
-        return false;
-      }
-      incognitoChatsRef.current = nextList;
-      setIncognitoChats(nextList);
-      return true;
-    }
+  // Broadcast local storage updates to sibling browser tabs/windows so simultaneous chats never lose visibility [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const broadcastLocalSync = (kind: 'regular_chats' | 'incognito_chats' | 'or_credits', userId?: string | null) => {
+    try {
+      broadcastSyncRef.current?.postMessage({
+        kind,
+        userId: userId !== undefined ? userId : currentUser?.id || null,
+        ts: Date.now(),
+      });
+    } catch {}
+  };
 
-    const targetUser = opts?.user !== undefined ? opts.user : currentUser;
-    const targetKey = opts?.key !== undefined ? opts.key : cryptoKey;
-    const saveRes = await saveRegularChatsLocally(nextList, {
-      userId: targetUser?.id || null,
-      cryptoKey: targetKey,
-      salt: targetUser?.salt,
-    });
+  // Increment daily OpenRouter credit counter locally, broadcast to sibling tabs, and persist in Worker D1 [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const recordOpenRouterRequest = () => {
+    const uid = currentUser?.id || null;
+    const localUpdated = incrementOpenRouterCreditsLocally(uid, 1);
+    setOpenRouterCreditsUsed(localUpdated.creditsUsed);
+    broadcastLocalSync('or_credits', uid);
 
-    if (!saveRes.success) {
-      if (saveRes.locked) {
-        setIsRegularHistoryLocked(true);
-        setHistoryNotice(
-          saveRes.error ||
-            'Your encrypted regular chat history is locked. Open Settings > Account and enter your password to unlock.'
-        );
-      } else {
-        setQuotaErrorNotice(saveRes.error || 'Unable to save regular chats in browser localStorage.');
-      }
-      if (opts?.keepInMemoryOnError && !saveRes.locked) {
-        chatsRef.current = nextList;
-        setChats(nextList);
-      }
-      return false;
+    if (uid) {
+      workerClient
+        .incrementOpenRouterCredits(1)
+        .then((res) => {
+          if (res.success && res.data) {
+            saveOpenRouterCreditsLocally(uid, res.data.creditsUsed, res.data.usageDateUtc);
+            setOpenRouterCreditsUsed(res.data.creditsUsed);
+            broadcastLocalSync('or_credits', uid);
+          }
+        })
+        .catch(() => {});
     }
-
-    chatsRef.current = nextList;
-    setChats(nextList);
-    return true;
   };
 
   // Derive CryptoKey and restore regular chats strictly from browser localStorage (never Supabase, never downgrade signed-in history to plaintext) [Commented by: Google AI Studio on 28/11/2026 07:32]
   useEffect(() => {
     let cancelled = false;
+
+    const localCredits = loadOpenRouterCreditsLocally(currentUser?.id || null);
+    setOpenRouterCreditsUsed(localCredits.creditsUsed);
+
+    if (currentUser?.id) {
+      workerClient
+        .getOpenRouterCredits()
+        .then((res) => {
+          if (cancelled || !res.success || !res.data) return;
+          saveOpenRouterCreditsLocally(currentUser.id, res.data.creditsUsed, res.data.usageDateUtc);
+          setOpenRouterCreditsUsed(res.data.creditsUsed);
+        })
+        .catch(() => {});
+    }
 
     if (currentUser && passwordSecret) {
       deriveKeyFromPassword(passwordSecret, currentUser.salt || 'default_nanobot_salt')
@@ -571,7 +635,7 @@ export default function App() {
         })
         .catch((err) => {
           if (cancelled) return;
-          console.error('Error deriving encryption key:', err);
+          console.error('Error deriving encryption key:', err instanceof Error ? err.name : 'KeyDerivationError');
           setCryptoKey(null);
           chatsRef.current = [];
           setChats([]);
@@ -612,16 +676,165 @@ export default function App() {
     };
   }, [currentUser, passwordSecret]);
 
-  // Export currently active regular or incognito noodle history client-side as a structured JSON backup file [Commented by: Google AI Studio on 28/11/2026 07:32]
+  // Automatically reset OpenRouter Credits Used counter to 0 at 00:00 UTC and re-sync on window focus [Commented by: Google AI Studio on 30/11/2026 17:30]
+  useEffect(() => {
+    let timerId: number | null = null;
+    let active = true;
+
+    const syncCreditResetWindow = () => {
+      if (!active) return;
+      const uid = currentUser?.id || null;
+      const latestLocal = loadOpenRouterCreditsLocally(uid);
+      setOpenRouterCreditsUsed(latestLocal.creditsUsed);
+
+      if (uid) {
+        workerClient
+          .getOpenRouterCredits()
+          .then((res) => {
+            if (!active || !res.success || !res.data) return;
+            saveOpenRouterCreditsLocally(uid, res.data.creditsUsed, res.data.usageDateUtc);
+            setOpenRouterCreditsUsed(res.data.creditsUsed);
+          })
+          .catch(() => {});
+      }
+
+      const { msUntilReset } = getOpenRouterUtcResetWindow();
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        if (!active) return;
+        const { usageDateUtc } = getOpenRouterUtcResetWindow();
+        saveOpenRouterCreditsLocally(uid, 0, usageDateUtc);
+        setOpenRouterCreditsUsed(0);
+        syncCreditResetWindow();
+      }, msUntilReset + 150);
+    };
+
+    syncCreditResetWindow();
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncCreditResetWindow();
+      }
+    };
+    window.addEventListener('focus', syncCreditResetWindow);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      active = false;
+      if (timerId !== null) window.clearTimeout(timerId);
+      window.removeEventListener('focus', syncCreditResetWindow);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [currentUser?.id]);
+
+  // Cross-window synchronization via storage events + BroadcastChannel so two simultaneous chat windows never lose chats [Commented by: Google AI Studio on 30/11/2026 17:30]
+  useEffect(() => {
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('nanobot_local_sync');
+        broadcastSyncRef.current = channel;
+      }
+    } catch {}
+
+    const reloadRegularChatsFromDisk = async () => {
+      if (currentUser && (!cryptoKey || isRegularHistoryLocked)) return;
+      const loaded = await loadRegularChatsLocally({
+        userId: currentUser?.id || null,
+        cryptoKey: currentUser ? cryptoKey : null,
+        salt: currentUser?.salt,
+      });
+      if (loaded.locked) return;
+      const diskChats = loaded.chats as ChatSession[];
+      if (isGeneratingRef.current && activeChatIdRef.current) {
+        const activeInMemory = chatsRef.current.find((c) => c.id === activeChatIdRef.current);
+        const merged = activeInMemory
+          ? mergeLocalChatLists(diskChats, [activeInMemory])
+          : diskChats;
+        chatsRef.current = merged;
+        setChats(merged);
+      } else {
+        chatsRef.current = diskChats;
+        setChats(diskChats);
+      }
+    };
+
+    const reloadIncognitoChatsFromDisk = () => {
+      const loaded = loadIncognitoChatsLocally();
+      const diskChats = loaded.chats as ChatSession[];
+      if (isGeneratingRef.current && activeChatIdRef.current) {
+        const activeInMemory = incognitoChatsRef.current.find((c) => c.id === activeChatIdRef.current);
+        const merged = activeInMemory
+          ? mergeLocalChatLists(diskChats, [activeInMemory])
+          : diskChats;
+        incognitoChatsRef.current = merged;
+        setIncognitoChats(merged);
+      } else {
+        incognitoChatsRef.current = diskChats;
+        setIncognitoChats(diskChats);
+      }
+    };
+
+    const reloadCreditsFromDisk = () => {
+      const loaded = loadOpenRouterCreditsLocally(currentUser?.id || null);
+      setOpenRouterCreditsUsed(loaded.creditsUsed);
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (!e.key) return;
+      if (e.key === 'nanobot_incognito_chats') {
+        reloadIncognitoChatsFromDisk();
+      } else if (
+        e.key === 'nanobot_chats' ||
+        (currentUser?.id && e.key === `nanobot_encrypted_chats_${currentUser.id}`)
+      ) {
+        void reloadRegularChatsFromDisk();
+      } else if (e.key.startsWith('nanobot_or_credits_')) {
+        reloadCreditsFromDisk();
+      }
+    };
+
+    const handleBroadcast = (event: MessageEvent) => {
+      const data = event.data as { kind?: string; userId?: string | null } | null;
+      if (!data?.kind) return;
+      if (data.kind === 'incognito_chats') {
+        reloadIncognitoChatsFromDisk();
+      } else if (data.kind === 'regular_chats') {
+        const expectedUser = currentUser?.id || null;
+        if ((data.userId || null) === expectedUser) {
+          void reloadRegularChatsFromDisk();
+        }
+      } else if (data.kind === 'or_credits') {
+        reloadCreditsFromDisk();
+      }
+    };
+
+    window.addEventListener('storage', handleStorage);
+    if (channel) {
+      channel.addEventListener('message', handleBroadcast);
+    }
+
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      if (channel) {
+        channel.removeEventListener('message', handleBroadcast);
+        channel.close();
+      }
+      if (broadcastSyncRef.current === channel) {
+        broadcastSyncRef.current = null;
+      }
+    };
+  }, [currentUser, cryptoKey, isRegularHistoryLocked]);
+
+  // Export currently active regular or incognito chat history client-side as a structured JSON backup file [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleExportActiveChat = () => {
     const currentVisibleChats = isIncognito ? incognitoChatsRef.current : chatsRef.current;
-    const targetChat =
-      currentVisibleChats.find((c) => c.id === activeChatId) ||
-      (activeChatId ? null : currentVisibleChats[0]);
-    if (!targetChat || targetChat.messages.length === 0) {
+    const targetChat = activeChatId
+      ? currentVisibleChats.find((c) => c.id === activeChatId) || null
+      : null;
+    if (!targetChat || !Array.isArray(targetChat.messages) || targetChat.messages.length === 0) {
       setExportStatusNotice({
         type: 'error',
-        text: 'Cannot export: select an active conversation with at least one message.',
+        text: 'Cannot export: the active chat is empty. Send at least one message before exporting.',
       });
       return;
     }
@@ -636,7 +849,7 @@ export default function App() {
         output_content: o.output_content,
         created_at: o.created_at || new Date().toISOString(),
       }));
-      exportNoodleAsJson(targetChat, outputs);
+      exportChatAsJson(targetChat, outputs);
       setExportStatusNotice({
         type: 'success',
         text: 'Conversation backup downloaded as DO_NOT_EDIT_BACKUP_FOR_nanobot.json.',
@@ -646,7 +859,8 @@ export default function App() {
       }, 4000);
     } catch (err: unknown) {
       const e = err as Error;
-      console.error('JSON chat export failed:', e);
+      // Log only non-sensitive exception class name [Commented by: Google AI Studio on 30/11/2026 17:54]
+      console.error('JSON chat export failed:', err instanceof Error ? err.name : 'JsonExportError');
       setExportStatusNotice({
         type: 'error',
         text: e.message || 'Failed to export conversation as JSON.',
@@ -667,7 +881,7 @@ export default function App() {
     if (isIncognito) {
       setShareStatusNotice({
         type: 'error',
-        text: 'Sharing is unavailable while Incognito Noodle mode is active.',
+        text: 'Sharing is unavailable while Incognito Chat mode is active.',
       });
       return;
     }
@@ -676,7 +890,7 @@ export default function App() {
     if (!targetChat || targetChat.messages.length === 0) {
       setShareStatusNotice({
         type: 'error',
-        text: 'Cannot share an empty noodle. Send at least one message first.',
+        text: 'Cannot share an empty chat. Send at least one message first.',
       });
       return;
     }
@@ -720,7 +934,8 @@ export default function App() {
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to create share link.';
-      console.warn('Share noodle notice:', message);
+      // Log only non-sensitive exception class name [Commented by: Google AI Studio on 30/11/2026 17:54]
+      console.warn('Share chat notice:', err instanceof Error ? err.name : 'ShareChatError');
       setShareStatusNotice({
         type: 'error',
         text: message,
@@ -742,7 +957,7 @@ export default function App() {
     if (!targetChat?.shareId) {
       setShareStatusNotice({
         type: 'error',
-        text: 'This noodle does not currently have an active share link.',
+        text: 'This chat does not currently have an active share link.',
       });
       return;
     }
@@ -750,7 +965,7 @@ export default function App() {
     setPendingRevokeShare({
       chatId: targetChat.id,
       shareId: targetChat.shareId,
-      title: targetChat.title || 'Shared Noodle',
+      title: targetChat.title || 'Shared Chat',
     });
   };
 
@@ -777,7 +992,7 @@ export default function App() {
         setRevokeShareError(null);
         setShareStatusNotice({
           type: 'success',
-          text: 'Share link revoked. Anyone with the previous link can no longer view or fork this noodle.',
+          text: 'Share link revoked. Anyone with the previous link can no longer view or fork this chat.',
         });
       } else {
         throw new Error(res.error || 'Failed to revoke share link.');
@@ -794,11 +1009,11 @@ export default function App() {
     }
   };
 
-  // Import shared noodle via URL into an independent local copy (signed-in) or view-only snapshot (signed-out) [Commented by: Google AI Studio at 24/11/2026 17:13]
+  // Import shared chat via URL into an independent local copy (signed-in) or view-only snapshot (signed-out) [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleImportFromUrl = async (urlStr: string) => {
     const { shareId, error: parseError } = extractShareIdFromInput(urlStr);
     if (!shareId) {
-      setImportUrlError(parseError || 'Please enter a valid shared noodle link or share ID.');
+      setImportUrlError(parseError || 'Please enter a valid shared chat link or share ID.');
       return;
     }
 
@@ -814,21 +1029,20 @@ export default function App() {
             setIsSettingsOpen(true);
             return;
           }
-          // Fork into current account as an independent local noodle without retaining original shareId
-          const importedNoodle = createForkedChatSession({
+          // Fork into current account as an independent local chat using atomic read-merge-write without retaining original shareId [Commented by: Google AI Studio on 30/11/2026 17:30]
+          const importedChat = createForkedChatSession({
             id: res.share.id,
-            title: res.share.title || 'Imported Noodle',
+            title: res.share.title || 'Imported Chat',
             messages: (res.share.messages || []) as ChatMessage[],
           }) as ChatSession;
-          const nextChats = [importedNoodle, ...chatsRef.current];
-          const saved = await persistChatsList(nextChats, { incognito: false });
+          const saved = await persistChat(importedChat, { incognito: false });
           if (!saved) {
             setImportUrlError('Imported snapshot could not be saved to browser localStorage.');
             return;
           }
           setIsIncognito(false);
           setIncognitoModeFlagLocally(false);
-          setActiveChatId(importedNoodle.id);
+          setActiveChatId(importedChat.id);
           setSharedChatView(null);
           setIsProvideUrlModalOpen(false);
           setProvideUrlInput('');
@@ -851,11 +1065,11 @@ export default function App() {
           setImportUrlError(null);
         }
       } else {
-        setImportUrlError(res.error || 'Failed to load shared noodle. The link may be invalid or expired.');
+        setImportUrlError(res.error || 'Failed to load shared chat. The link may be invalid or expired.');
       }
     } catch (err: unknown) {
       const e = err as Error;
-      setImportUrlError(`Error loading shared noodle: ${e.message || 'Unknown error'}`);
+      setImportUrlError(`Error loading shared chat: ${e.message || 'Unknown error'}`);
     } finally {
       setIsImportingUrl(false);
     }
@@ -870,7 +1084,7 @@ export default function App() {
     if (!rawShareParam) {
       setShareStatusNotice({
         type: 'error',
-        text: 'The shared noodle link is incomplete or missing a share identifier.',
+        text: 'The shared chat link is incomplete or missing a share identifier.',
       });
       return;
     }
@@ -896,13 +1110,14 @@ export default function App() {
         } else {
           setShareStatusNotice({
             type: 'error',
-            text: res.error || 'Shared noodle could not be found or has expired after 30 days.',
+            text: res.error || 'Shared chat could not be found or has expired after 30 days.',
           });
         }
       })
       .catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : 'Unable to load shared noodle.';
-        console.warn('Failed to load shared chat:', message);
+        const message = err instanceof Error ? err.message : 'Unable to load shared chat.';
+        // Log only non-sensitive exception class name [Commented by: Google AI Studio on 30/11/2026 17:54]
+        console.warn('Failed to load shared chat:', err instanceof Error ? err.name : 'SharedChatLoadError');
         setShareStatusNotice({
           type: 'error',
           text: message,
@@ -964,7 +1179,7 @@ export default function App() {
   const handleSelectChat = async (id: string) => {
     setSharedChatView(null);
     setShareStatusNotice(null);
-    if (window.location.search.includes('share=')) {
+    if (new URLSearchParams(window.location.search).has('share')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
     const robotsMeta = document.querySelector('meta[name="robots"]');
@@ -982,10 +1197,13 @@ export default function App() {
         (m) => m.metadata?.mode === 'voice' || m.metadata?.composerMode === 'voice'
       )
     );
-    if (hasVoiceMessages) {
+    if (hasVoiceMessages || cachedTarget?.mode === 'voice') {
       setWorkspaceMode('voice');
       setHasVoiceSessionStarted(true);
-    } else if (workspaceMode === 'voice') {
+    } else if (cachedTarget?.mode === 'agent') {
+      setWorkspaceMode('agent');
+      setHasVoiceSessionStarted(false);
+    } else if (workspaceMode !== 'chat') {
       setWorkspaceMode('chat');
       setHasVoiceSessionStarted(false);
     }
@@ -1012,7 +1230,7 @@ export default function App() {
         setChatFileOutputs((prev) => ({ ...prev, [id]: mappedOutputs }));
       }
     } catch (err) {
-      console.warn('Local file outputs load notice:', err);
+      console.warn('Local file outputs load notice:', err instanceof Error ? err.name : 'LocalFileLoadError');
     }
 
     if (cachedTarget) {
@@ -1034,19 +1252,59 @@ export default function App() {
     }
   };
 
-  // Persist regular or incognito noodle strictly to browser localStorage; never Supabase or Worker D1 [Commented by: Google AI Studio on 28/11/2026 07:32]
+  // Persist regular or incognito chat atomically via read-merge-write in browser localStorage; never Supabase or Worker D1 [Commented by: Google AI Studio on 30/11/2026 17:30]
   const persistChat = async (
     chat: ChatSession,
     opts?: { incognito?: boolean; keepInMemoryOnError?: boolean }
   ): Promise<boolean> => {
     const targetIncognito = opts?.incognito ?? isIncognito;
-    const prev = targetIncognito ? incognitoChatsRef.current : chatsRef.current;
-    const exists = prev.some((c) => c.id === chat.id);
-    const updatedList = exists ? prev.map((c) => (c.id === chat.id ? chat : c)) : [chat, ...prev];
-    return persistChatsList(updatedList, {
-      incognito: targetIncognito,
-      keepInMemoryOnError: opts?.keepInMemoryOnError,
+    if (targetIncognito) {
+      const saveRes = upsertIncognitoChatLocally(chat);
+      if (!saveRes.success) {
+        setQuotaErrorNotice(saveRes.error || 'Unable to save incognito chats in browser localStorage.');
+        if (opts?.keepInMemoryOnError) {
+          const fallbackList = [chat, ...incognitoChatsRef.current.filter((c) => c.id !== chat.id)];
+          incognitoChatsRef.current = fallbackList;
+          setIncognitoChats(fallbackList);
+        }
+        return false;
+      }
+      const nextList = (saveRes.chats || []) as ChatSession[];
+      incognitoChatsRef.current = nextList;
+      setIncognitoChats(nextList);
+      broadcastLocalSync('incognito_chats', null);
+      return true;
+    }
+
+    const saveRes = await upsertRegularChatLocally(chat, {
+      userId: currentUser?.id || null,
+      cryptoKey,
+      salt: currentUser?.salt,
     });
+
+    if (!saveRes.success) {
+      if (saveRes.locked) {
+        setIsRegularHistoryLocked(true);
+        setHistoryNotice(
+          saveRes.error ||
+            'Your encrypted regular chat history is locked. Open Settings > Account and enter your password to unlock.'
+        );
+      } else {
+        setQuotaErrorNotice(saveRes.error || 'Unable to save regular chats in browser localStorage.');
+      }
+      if (opts?.keepInMemoryOnError && !saveRes.locked) {
+        const fallbackList = [chat, ...chatsRef.current.filter((c) => c.id !== chat.id)];
+        chatsRef.current = fallbackList;
+        setChats(fallbackList);
+      }
+      return false;
+    }
+
+    const nextList = (saveRes.chats || []) as ChatSession[];
+    chatsRef.current = nextList;
+    setChats(nextList);
+    broadcastLocalSync('regular_chats', currentUser?.id || null);
+    return true;
   };
 
   // Scroll to bottom
@@ -1056,17 +1314,25 @@ export default function App() {
     }
   };
 
-  // Detects manual upward scroll during active AI response stream [Commented by: Google AI Studio on 22/10/2026 04:51 PM]
+  // Precisely calculates distance from bottom using viewport-height-proportional thresholds for consistent auto-scroll snap behavior [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleChatScroll = () => {
-    if (!chatAreaRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = chatAreaRef.current;
-    const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
-    if (distanceFromBottom > 50) {
+    const container = chatAreaRef.current;
+    if (!container) return;
+    const { scrollTop, scrollHeight, clientHeight } = container;
+    const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+    if (clientHeight <= 0 || maxScrollTop <= 0) {
+      setIsUserScrolledUp(false);
+      return;
+    }
+    const distanceFromBottom = Math.max(0, maxScrollTop - scrollTop);
+    const scrollUpThreshold = Math.min(80, Math.max(32, Math.round(clientHeight * 0.06)));
+    const bottomSnapThreshold = Math.min(28, Math.max(12, Math.round(clientHeight * 0.025)));
+    if (distanceFromBottom > scrollUpThreshold) {
       setIsUserScrolledUp(true);
       if (isGenerating) {
         setIsAutoScrollActive(false);
       }
-    } else if (distanceFromBottom <= 20) {
+    } else if (distanceFromBottom <= bottomSnapThreshold) {
       setIsUserScrolledUp(false);
     }
   };
@@ -1132,6 +1398,152 @@ export default function App() {
     }
   };
 
+  // Generate exact sidebar chat title using nvidia/nemotron-3.5-super-vl:free with reasoning turned off across Chat, Agent, and Voice modes [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const generateChatTitleWithNemotron = async (
+    userMessage: string,
+    aiResponse: string,
+    apiKey: string,
+    optOutTraining: boolean
+  ): Promise<string> => {
+    const cleanUser = extractMessageTextForNaming(userMessage);
+    const cleanAi = aiResponse.trim().slice(0, 1800) || 'Response received';
+    if (!apiKey || apiKey.trim().startsWith('enc:')) {
+      return generateChatSessionTitle(cleanUser, cleanAi);
+    }
+
+    const basePayload: Record<string, unknown> = {
+      model: 'nvidia/nemotron-3.5-super-vl:free',
+      temperature: 0.0,
+      stream: false,
+      reasoning: { enabled: false },
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You name chat conversations for a sidebar. Based only on the first user message and the first AI reply, output ONLY the exact name of the chat (2 to 6 words, plain text, no quotation marks, no trailing punctuation, no markdown, no extra commentary).',
+        },
+        {
+          role: 'user',
+          content: `First user message:\n${cleanUser.slice(0, 1500)}\n\nFirst AI reply:\n${cleanAi}`,
+        },
+      ],
+    };
+
+    if (optOutTraining) {
+      basePayload.provider = { data_collection: 'deny' };
+    }
+
+    try {
+      recordOpenRouterRequest();
+      let res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'HTTP-Referer': window.location.origin,
+          'X-Title': 'nanobot',
+        },
+        body: JSON.stringify(basePayload),
+      });
+
+      if (!res.ok && res.status === 400 && basePayload.provider) {
+        delete basePayload.provider;
+        res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            'HTTP-Referer': window.location.origin,
+            'X-Title': 'nanobot',
+          },
+          body: JSON.stringify(basePayload),
+        });
+      }
+
+      if (!res.ok && res.status === 400 && (basePayload.reasoning as any)?.enabled === false) {
+        basePayload.reasoning = { effort: 'none' };
+        res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            'HTTP-Referer': window.location.origin,
+            'X-Title': 'nanobot',
+          },
+          body: JSON.stringify(basePayload),
+        });
+      }
+
+      if (!res.ok) {
+        return generateChatSessionTitle(cleanUser, cleanAi);
+      }
+
+      const data = await res.json();
+      const rawTitle = String(data?.choices?.[0]?.message?.content || '');
+      const sanitized = sanitizeAiGeneratedChatTitle(rawTitle);
+      return sanitized || generateChatSessionTitle(cleanUser, cleanAi);
+    } catch {
+      return generateChatSessionTitle(cleanUser, cleanAi);
+    }
+  };
+
+  // Apply Nemotron-generated sidebar title atomically without clobbering concurrent chats or manual renames [Commented by: Google AI Studio on 30/11/2026 17:30]
+  const applyNemotronChatTitle = async (
+    chatId: string,
+    userMessage: string,
+    aiResponse: string,
+    fallbackTitle: string,
+    apiKey: string,
+    params: {
+      incognito: boolean;
+      userId: string | null;
+      cryptoKey: CryptoKey | null;
+      salt?: string | null;
+      optOutTraining: boolean;
+    }
+  ): Promise<void> => {
+    const aiTitle = await generateChatTitleWithNemotron(
+      userMessage,
+      aiResponse,
+      apiKey,
+      params.optOutTraining
+    );
+    if (!aiTitle || aiTitle === fallbackTitle) return;
+
+    if (params.incognito) {
+      const res = mutateIncognitoChatsLocally((latest) =>
+        latest.map((c) =>
+          c.id === chatId && c.title === fallbackTitle ? { ...c, title: aiTitle } : c
+        )
+      );
+      if (res.success && res.chats) {
+        const nextList = res.chats as ChatSession[];
+        incognitoChatsRef.current = nextList;
+        setIncognitoChats(nextList);
+        broadcastLocalSync('incognito_chats', null);
+      }
+      return;
+    }
+
+    const res = await mutateRegularChatsLocally(
+      (latest) =>
+        latest.map((c) =>
+          c.id === chatId && c.title === fallbackTitle ? { ...c, title: aiTitle } : c
+        ),
+      {
+        userId: params.userId,
+        cryptoKey: params.cryptoKey,
+        salt: params.salt,
+      }
+    );
+    if (res.success && res.chats) {
+      const nextList = res.chats as ChatSession[];
+      chatsRef.current = nextList;
+      setChats(nextList);
+      broadcastLocalSync('regular_chats', params.userId);
+    }
+  };
+
   // Smooth Token Streaming Ticker
   const startStreamSmoothing = () => {
     targetContentRef.current = '';
@@ -1192,7 +1604,7 @@ export default function App() {
   const handleStartNewChat = () => {
     setSharedChatView(null);
     setShareStatusNotice(null);
-    if (window.location.search.includes('share=')) {
+    if (new URLSearchParams(window.location.search).has('share')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
     const robotsMeta = document.querySelector('meta[name="robots"]');
@@ -1281,7 +1693,8 @@ export default function App() {
         const processed = await analyzeFileWithScript(file);
         setAttachments((prev) => [...prev, processed]);
       } catch (err) {
-        console.error('Error analyzing file:', err);
+        // Log only non-sensitive exception class name [Commented by: Google AI Studio on 30/11/2026 17:54]
+        console.error('Error analyzing file:', err instanceof Error ? err.name : 'FileAnalysisError');
       } finally {
         setCurrentStatus(null);
       }
@@ -1349,15 +1762,23 @@ export default function App() {
       return;
     }
 
-    // Determined API keys strictly from authenticated user profile, removing obsolete global env fallbacks [Commented by: Google AI Studio on 01/11/2026 04:18 PM]
+    // Determined API keys strictly from authenticated user profile, never allowing locked/encrypted values to reach providers [Commented by: Google AI Studio on 03/12/2026 15:22]
     const orKey = currentUser?.openrouter_key || '';
     const tvKey = currentUser?.tavily_key || '';
+    const isOrLocked = Boolean(currentUser?.credential_status?.openrouterLocked || orKey.startsWith('enc:'));
+    const isTvLocked = Boolean(currentUser?.credential_status?.tavilyLocked || tvKey.startsWith('enc:'));
+    const safeTvKey = isTvLocked ? '' : tvKey;
 
-    if (orKey.startsWith('enc:')) {
+    if (orKey.startsWith('enc:') || isOrLocked) {
+      const lockOrFailMsg =
+        currentUser?.credential_status?.state === 'decryption_failed'
+          ? currentUser.credential_status.message ||
+            'Your OpenRouter API Key could not be unlocked. Open Settings > Account for password recovery or reauthentication.'
+          : 'Your OpenRouter API Key is zero-knowledge encrypted. Open Settings > Account and enter your account password to unlock.';
       if (isVoiceTurn) {
-        setVoiceError('Your OpenRouter API Key is zero-knowledge encrypted. Unlock your credentials in Account Settings.');
+        setVoiceError(lockOrFailMsg);
       } else {
-        setHistoryNotice('Your OpenRouter API Key is zero-knowledge encrypted. Open Settings > Account and enter your account password to unlock.');
+        setHistoryNotice(lockOrFailMsg);
       }
       setIsSettingsOpen(true);
       return;
@@ -1365,8 +1786,13 @@ export default function App() {
 
     // Require Tavily key (and unlock if encrypted) before starting Deep Research outside Voice mode [Commented by: Google AI Studio on 28/11/2026 06:58]
     if (!isVoiceTurn) {
-      if (composerMode === 'deep_research' && tvKey.startsWith('enc:')) {
-        setHistoryNotice('Your Tavily API Key is zero-knowledge encrypted. Open Settings > Account and enter your account password to unlock.');
+      if (composerMode === 'deep_research' && (isTvLocked || tvKey.startsWith('enc:'))) {
+        setHistoryNotice(
+          currentUser?.credential_status?.state === 'decryption_failed'
+            ? currentUser.credential_status.message ||
+              'Your Tavily API Key could not be unlocked. Open Settings > Account for password recovery or reauthentication.'
+            : 'Your Tavily API Key is zero-knowledge encrypted. Open Settings > Account and enter your account password to unlock.'
+        );
         setIsSettingsOpen(true);
         return;
       }
@@ -1412,9 +1838,14 @@ export default function App() {
       });
     }
 
-    const promptSummary = trimmedPrompt || (attachments.length > 0 ? attachments[0].name : 'New Noodle');
+    const promptSummary = trimmedPrompt || (attachments.length > 0 ? attachments[0].name : 'New Chat');
+    const sessionCreationMode: 'chat' | 'agent' | 'voice' = isVoiceTurn
+      ? 'voice'
+      : workspaceMode === 'agent'
+      ? 'agent'
+      : 'chat';
 
-    // Create or locate noodle session (regular or incognito kept isolated) [Commented by: Google AI Studio on 28/11/2026 07:32]
+    // Create or locate chat session with collision-resistant ID and persisted creation mode (regular or incognito kept isolated) [Commented by: Google AI Studio on 30/11/2026 17:30]
     let chat = activeChat ? { ...activeChat, messages: [...activeChat.messages] } : undefined;
     let forkedFromShared = false;
     if (isEditMode && chat) {
@@ -1425,15 +1856,19 @@ export default function App() {
       };
     } else if (!chat && sharedChatView) {
       chat = createForkedChatSession(sharedChatView) as ChatSession;
+      chat.mode = chat.mode || sessionCreationMode;
       forkedFromShared = true;
     } else if (!chat) {
       chat = {
-        id: Date.now().toString(),
+        id: createUniqueChatId(),
         title: promptSummary.slice(0, 30),
         messages: [],
         pinned: false,
-        updated: Date.now()
+        updated: Date.now(),
+        mode: sessionCreationMode,
       };
+    } else if (!chat.mode) {
+      chat.mode = sessionCreationMode;
     }
 
     // Prepare User Message object before persistence check [Commented by: Google AI Studio on 28/11/2026 07:32]
@@ -1515,7 +1950,8 @@ export default function App() {
             }
           })
           .catch((err) => {
-            console.warn('IndexedDB saveOriginalFile error:', err);
+            // Log only non-sensitive exception class name [Commented by: Google AI Studio on 30/11/2026 17:54]
+            console.warn('IndexedDB saveOriginalFile error:', err instanceof Error ? err.name : 'IndexedDbSaveError');
           });
       }
 
@@ -1562,7 +1998,7 @@ export default function App() {
             }));
           })
           .catch((err) => {
-            console.warn('saveLocalFileOutput notice:', err);
+            console.warn('saveLocalFileOutput notice:', err instanceof Error ? err.name : 'LocalFileSaveError');
           });
       }
     });
@@ -1600,7 +2036,7 @@ export default function App() {
           const researchResult = await runDeepResearch(
             researchQuery,
             isPro ? 'pro' : 'mini',
-            tvKey,
+            safeTvKey,
             (status) => setCurrentStatus(status),
             signal
           );
@@ -1621,14 +2057,31 @@ export default function App() {
           };
 
           chat.messages.push(aiMsg);
-          // Generate concise descriptive title for new chat session parsing first user message and AI response [Commented by: Google AI Studio on 22/10/2026 04:51 PM]
-          if (chat.messages.length === 2) {
-            const firstUserContent = typeof chat.messages[0].content === 'string'
-              ? chat.messages[0].content
-              : '';
-            chat.title = generateChatSessionTitle(firstUserContent, researchResult.content);
+          // Persist immediate fallback title then refine via Nemotron 3.5 Super VL (reasoning off) if OpenRouter key exists [Commented by: Google AI Studio on 30/11/2026 17:30]
+          const isFirstTurnResearch = chat.messages.length === 2;
+          const firstUserContentResearch = isFirstTurnResearch
+            ? extractMessageTextForNaming(chat.messages[0].content, promptSummary)
+            : '';
+          if (isFirstTurnResearch) {
+            chat.title = generateChatSessionTitle(firstUserContentResearch, researchResult.content);
           }
           await persistChat(chat, { keepInMemoryOnError: true });
+          if (isFirstTurnResearch && orKey) {
+            void applyNemotronChatTitle(
+              chat.id,
+              firstUserContentResearch,
+              researchResult.content,
+              chat.title,
+              orKey,
+              {
+                incognito: isIncognito,
+                userId: currentUser?.id || null,
+                cryptoKey,
+                salt: currentUser?.salt,
+                optOutTraining: isIncognito || currentUser?.model_training === false,
+              }
+            );
+          }
           setCurrentStatus(null);
         } catch (err: unknown) {
           const e = err as Error;
@@ -1650,8 +2103,12 @@ export default function App() {
       }
     }
 
-    // Configured system prompt with real MCP server tool definitions, Learn Step By Step tutor mode, Voice Fish Audio speech formatting, and URL scraping capability [Commented by: Google AI Studio on 28/11/2026 06:55]
-    const customInstructions = currentUser?.ai_instructions || '';
+    // Guard custom instructions so locked or enc: ciphertext never enters the AI system prompt [Commented by: Google AI Studio on 03/12/2026 15:22]
+    const rawInstructions = currentUser?.ai_instructions || '';
+    const customInstructions =
+      currentUser?.credential_status?.instructionsLocked || rawInstructions.trim().startsWith('enc:')
+        ? ''
+        : rawInstructions;
     const learnStepByStepPrompt =
       !isVoiceTurn && composerMode === 'learn_step_by_step'
         ? `\n8. Learn Step By Step Mode (ACTIVE): Act as an encouraging, structured master tutor guiding the user step by step. Always organize explanations into clear, numbered progressive steps (Step 1, Step 2, Step 3, etc.). For each step: explain the intuition and "why" before technical details, provide a concrete worked example or analogy, point out common mistakes to avoid, and end with a brief comprehension check or next-step prompt so the user learns actively.`
@@ -1738,13 +2195,17 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           }
         }
       } catch (e) {
-        console.warn('Notice loading active MCP tools for session:', e);
+        console.warn('Notice loading active MCP tools for session:', e instanceof Error ? e.name : 'McpToolsLoadError');
       }
     }
 
     // Genuine tool-calling loop compatible with OpenRouter and Cloudflare Worker backend execution [Commented by: Google AI Studio on 31/10/2026 10:31 PM]
     async function runGeneration(messagesArr: typeof apiMessages, depth = 0) {
       if (depth > 5) return; // Prevent infinite tool execution loops
+      // Defense-in-depth: never dispatch OpenRouter request if API key is missing or enc: ciphertext [Commented by: Google AI Studio on 03/12/2026 15:22]
+      if (!orKey || orKey.trim().startsWith('enc:')) {
+        throw new Error('OpenRouter credentials are locked or unavailable. Please unlock your credentials in Settings > Account.');
+      }
       setCurrentStatus(depth > 0 ? 'Analyzing Tool Results...' : 'Generating Answer...');
 
       // In Voice mode, enforce model_training OFF and reasoning disabled on Nemotron while keeping all tools enabled [Commented by: Google AI Studio on 28/11/2026 06:55]
@@ -1777,6 +2238,8 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
         bodyPayload.tool_choice = 'auto';
       }
 
+      // Count OpenRouter request once per generation step sent with user's API key [Commented by: Google AI Studio on 30/11/2026 17:30]
+      recordOpenRouterRequest();
       let res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -2013,7 +2476,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           scrapPerformed = true;
           setCurrentStatus(`Scraping ${scrapMatches.length} Web Page${scrapMatches.length > 1 ? 's' : ''}...`);
           try {
-            const extracted = await extractUrlsWithTavily(scrapMatches, tvKey, signal);
+            const extracted = await extractUrlsWithTavily(scrapMatches, safeTvKey, signal);
             const combinedScraps = extracted
               .map((item, idx) => {
                 return `[Scraped Page ${idx + 1}] URL: ${item.url}\n${item.rawContent || item.error || 'Empty content'}`;
@@ -2034,7 +2497,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             await runGeneration(nextMessages, depth + 1);
             return;
           } catch (scrapErr) {
-            console.warn('Scraping execution error:', scrapErr);
+            console.warn('Scraping execution error:', scrapErr instanceof Error ? scrapErr.name : 'ScrapeError');
           }
         }
       }
@@ -2051,7 +2514,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           searchTriggered = true;
           setCurrentStatus(`Searching Online for ${queries.length} quer${queries.length > 1 ? 'ies' : 'y'}...`);
 
-          const searchPromises = queries.map((q) => performDynamicSearch(q, tvKey, signal));
+          const searchPromises = queries.map((q) => performDynamicSearch(q, safeTvKey, signal));
           const results = await Promise.all(searchPromises);
 
           const formattedSections: string[] = [];
@@ -2136,16 +2599,31 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
       };
 
       chat.messages.push(aiMessage);
-      // Generate concise descriptive title for new chat session parsing first user message and AI response [Commented by: Google AI Studio on 22/10/2026 04:51 PM]
-      if (chat.messages.length === 2) {
-        const firstUserContent = typeof chat.messages[0].content === 'string'
-          ? chat.messages[0].content
-          : Array.isArray(chat.messages[0].content)
-          ? chat.messages[0].content.find((c) => c.type === 'text')?.text || ''
-          : '';
-        chat.title = generateChatSessionTitle(firstUserContent, finalAssistantText);
+      // Persist immediate fallback title then name chat via nvidia/nemotron-3.5-super-vl:free (reasoning turned off) across Chat, Agent, and Voice modes [Commented by: Google AI Studio on 30/11/2026 17:30]
+      const isFirstConversationTurn = chat.messages.length === 2;
+      const firstUserTextForNaming = isFirstConversationTurn
+        ? extractMessageTextForNaming(chat.messages[0].content, promptSummary)
+        : '';
+      if (isFirstConversationTurn) {
+        chat.title = generateChatSessionTitle(firstUserTextForNaming, finalAssistantText);
       }
       await persistChat(chat, { keepInMemoryOnError: true });
+      if (isFirstConversationTurn && orKey) {
+        void applyNemotronChatTitle(
+          chat.id,
+          firstUserTextForNaming,
+          finalAssistantText,
+          chat.title,
+          orKey,
+          {
+            incognito: isIncognito,
+            userId: currentUser?.id || null,
+            cryptoKey,
+            salt: currentUser?.salt,
+            optOutTraining: isVoiceTurn ? true : (isIncognito || currentUser?.model_training === false),
+          }
+        );
+      }
 
       // Persist AI-generated file reading reader_code outputs strictly to browser localStorage (never Supabase) [Commented by: Google AI Studio on 28/11/2026 07:32]
       if (chat) {
@@ -2200,6 +2678,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             voiceId: voiceResolution.resolvedVoiceId,
             modelTrainingEnabled: !isIncognito && currentUser?.model_training !== false,
             signal,
+            onRequestDispatched: recordOpenRouterRequest,
           });
 
           currentAudioUrlRef.current = speechResult.audioUrl;
@@ -2300,8 +2779,13 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
     }
 
     const orKey = currentUser.openrouter_key || '';
-    if (orKey.startsWith('enc:')) {
-      setVoiceError('Your OpenRouter API Key is zero-knowledge encrypted. Unlock your credentials in Account Settings.');
+    if (orKey.startsWith('enc:') || currentUser.credential_status?.openrouterLocked) {
+      setVoiceError(
+        currentUser.credential_status?.state === 'decryption_failed'
+          ? currentUser.credential_status.message ||
+            'Your OpenRouter API Key could not be unlocked. Open Settings > Account for password recovery or reauthentication.'
+          : 'Your OpenRouter API Key is zero-knowledge encrypted. Unlock your credentials in Account Settings.'
+      );
       setIsSettingsOpen(true);
       return;
     }
@@ -2397,13 +2881,14 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
     }
   };
 
-  // Clear either incognito history explicitly OR unpinned regular history strictly from browser localStorage [Commented by: Google AI Studio on 28/11/2026 07:32]
+  // Clear either incognito history explicitly OR unpinned regular history strictly from browser localStorage via atomic mutation [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleClearChatHistory = async () => {
     if (isIncognito) {
       const toRemove = incognitoChatsRef.current;
       clearIncognitoHistoryLocally();
       setIncognitoChats([]);
       incognitoChatsRef.current = [];
+      broadcastLocalSync('incognito_chats', null);
       toRemove.forEach((c) => {
         deleteLocalConversationArtifacts('incognito', c.id);
         deleteOriginalFilesForChat(c.id).catch(() => {});
@@ -2418,26 +2903,42 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
       return;
     }
 
-    const currentRegular = chatsRef.current;
-    const remaining = currentRegular.filter((c) => Boolean(c.pinned));
-    const saved = await persistChatsList(remaining, { incognito: false });
-    if (!saved) return;
+    const removedIds: string[] = [];
+    const saveRes = await mutateRegularChatsLocally(
+      (latest) => {
+        latest.forEach((c) => {
+          if (!c.pinned) removedIds.push(c.id);
+        });
+        return latest.filter((c) => Boolean(c.pinned));
+      },
+      {
+        userId: currentUser?.id || null,
+        cryptoKey,
+        salt: currentUser?.salt,
+      }
+    );
+    if (!saveRes.success) {
+      if (saveRes.locked) setIsRegularHistoryLocked(true);
+      if (saveRes.error) setQuotaErrorNotice(saveRes.error);
+      return;
+    }
+    const remaining = (saveRes.chats || []) as ChatSession[];
+    chatsRef.current = remaining;
+    setChats(remaining);
+    broadcastLocalSync('regular_chats', currentUser?.id || null);
 
     const scope = currentUser ? currentUser.id : 'guest';
-    currentRegular.forEach((c) => {
-      if (!c.pinned) {
-        deleteLocalConversationArtifacts(scope, c.id);
-        deleteOriginalFilesForChat(c.id).catch(() => {});
-      }
+    removedIds.forEach((id) => {
+      deleteLocalConversationArtifacts(scope, id);
+      deleteOriginalFilesForChat(id).catch(() => {});
     });
 
-    const wasActiveCleared = currentRegular.some((c) => !c.pinned && c.id === activeChatId);
-    if (wasActiveCleared || !activeChatId) {
+    if ((activeChatId && removedIds.includes(activeChatId)) || !activeChatId) {
       handleStartNewChat();
     }
   };
 
-  // Toggle noodle pin with stable persistence strictly in browser localStorage (separated by regular vs incognito) [Commented by: Google AI Studio on 28/11/2026 07:32]
+  // Toggle chat pin atomically in browser localStorage (separated by regular vs incognito) [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleTogglePin = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
@@ -2446,15 +2947,39 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
       setIsSettingsOpen(true);
       return;
     }
-    const sourceList = isIncognito ? incognitoChatsRef.current : chatsRef.current;
-    const updated = sourceList.map((c) => (c.id === id ? { ...c, pinned: !Boolean(c.pinned) } : c));
-    const sorted = [...updated].sort(
-      (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0)
+    const applyPinToggle = (latest: ChatSession[]) =>
+      latest
+        .map((c) => (c.id === id ? { ...c, pinned: !Boolean(c.pinned) } : c))
+        .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0));
+
+    if (isIncognito) {
+      const res = mutateIncognitoChatsLocally((latest) => applyPinToggle(latest as ChatSession[]));
+      if (res.success && res.chats) {
+        const nextList = res.chats as ChatSession[];
+        incognitoChatsRef.current = nextList;
+        setIncognitoChats(nextList);
+        broadcastLocalSync('incognito_chats', null);
+      } else if (res.error) {
+        setQuotaErrorNotice(res.error);
+      }
+      return;
+    }
+
+    const res = await mutateRegularChatsLocally(
+      (latest) => applyPinToggle(latest as ChatSession[]),
+      { userId: currentUser?.id || null, cryptoKey, salt: currentUser?.salt }
     );
-    await persistChatsList(sorted, { incognito: isIncognito });
+    if (res.success && res.chats) {
+      const nextList = res.chats as ChatSession[];
+      chatsRef.current = nextList;
+      setChats(nextList);
+      broadcastLocalSync('regular_chats', currentUser?.id || null);
+    } else if (res.error) {
+      setQuotaErrorNotice(res.error);
+    }
   };
 
-  // Delete individual regular or incognito noodle and its browser-local files/outputs (never touches Supabase or Worker D1) [Commented by: Google AI Studio on 28/11/2026 07:32]
+  // Delete individual regular or incognito chat atomically and clean up browser-local files/outputs [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleDeleteChat = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isIncognito && currentUser && (!cryptoKey || isRegularHistoryLocked)) {
@@ -2462,10 +2987,31 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
       setIsSettingsOpen(true);
       return;
     }
-    const sourceList = isIncognito ? incognitoChatsRef.current : chatsRef.current;
-    const nextList = sourceList.filter((c) => c.id !== id);
-    const saved = await persistChatsList(nextList, { incognito: isIncognito });
-    if (!saved) return;
+
+    if (isIncognito) {
+      const res = mutateIncognitoChatsLocally((latest) => latest.filter((c) => c.id !== id));
+      if (!res.success) {
+        if (res.error) setQuotaErrorNotice(res.error);
+        return;
+      }
+      const nextList = (res.chats || []) as ChatSession[];
+      incognitoChatsRef.current = nextList;
+      setIncognitoChats(nextList);
+      broadcastLocalSync('incognito_chats', null);
+    } else {
+      const res = await mutateRegularChatsLocally(
+        (latest) => latest.filter((c) => c.id !== id),
+        { userId: currentUser?.id || null, cryptoKey, salt: currentUser?.salt }
+      );
+      if (!res.success) {
+        if (res.error) setQuotaErrorNotice(res.error);
+        return;
+      }
+      const nextList = (res.chats || []) as ChatSession[];
+      chatsRef.current = nextList;
+      setChats(nextList);
+      broadcastLocalSync('regular_chats', currentUser?.id || null);
+    }
 
     const scope = isIncognito ? 'incognito' : (currentUser ? currentUser.id : 'guest');
     deleteOriginalFilesForChat(id).catch(() => {});
@@ -2473,7 +3019,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
     if (activeChatId === id) handleStartNewChat();
   };
 
-  // Rename regular or incognito noodle strictly in browser localStorage [Commented by: Google AI Studio on 28/11/2026 07:32]
+  // Rename regular or incognito chat atomically in browser localStorage [Commented by: Google AI Studio on 30/11/2026 17:30]
   const handleRenameChat = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isIncognito && currentUser && (!cryptoKey || isRegularHistoryLocked)) {
@@ -2483,12 +3029,31 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
     }
     const sourceList = isIncognito ? incognitoChatsRef.current : chatsRef.current;
     const chat = sourceList.find((c) => c.id === id);
-    const nextTitle = prompt('Rename noodle:', chat?.title)?.trim();
+    const nextTitle = prompt('Rename chat:', chat?.title)?.trim();
     if (nextTitle) {
-      const nextList = sourceList.map((c) =>
-        c.id === id ? { ...c, title: nextTitle.slice(0, 50) } : c
-      );
-      await persistChatsList(nextList, { incognito: isIncognito });
+      const clipped = nextTitle.slice(0, 50);
+      if (isIncognito) {
+        const res = mutateIncognitoChatsLocally((latest) =>
+          latest.map((c) => (c.id === id ? { ...c, title: clipped } : c))
+        );
+        if (res.success && res.chats) {
+          const nextList = res.chats as ChatSession[];
+          incognitoChatsRef.current = nextList;
+          setIncognitoChats(nextList);
+          broadcastLocalSync('incognito_chats', null);
+        }
+      } else {
+        const res = await mutateRegularChatsLocally(
+          (latest) => latest.map((c) => (c.id === id ? { ...c, title: clipped } : c)),
+          { userId: currentUser?.id || null, cryptoKey, salt: currentUser?.salt }
+        );
+        if (res.success && res.chats) {
+          const nextList = res.chats as ChatSession[];
+          chatsRef.current = nextList;
+          setChats(nextList);
+          broadcastLocalSync('regular_chats', currentUser?.id || null);
+        }
+      }
     }
   };
 
@@ -2617,25 +3182,24 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           <h3 className={`font-semibold text-base tracking-wide ${sidebarOpen ? 'max-sm:pr-12' : ''} ${
             theme === 'Minimalist Light' ? 'text-neutral-800' : 'text-neutral-300'
           }`}>
-            {isIncognito ? 'Incognito History 🕶️' : 'Noodle History ◴'}
+            {isIncognito ? 'Incognito History 🕶️' : 'Chat History ◴'}
           </h3>
         </div>
 
-        {/* Noodle History Search Bar (Available exclusively to signed-in users) */}
-        {/* Restricted noodle history search bar visibility and title filtering exclusively to signed-in users [Commented by: Google AI Studio on 28/10/2026 12:12 PM] */}
+        {/* Chat History Search Bar (Available exclusively to signed-in users) [Commented by: Google AI Studio on 30/11/2026 17:30] */}
         {currentUser && (
           <div className="relative mb-3">
             <input
               type="text"
               value={historySearchQuery}
               onChange={(e) => setHistorySearchQuery(e.target.value)}
-              placeholder="Search noodles by title..."
+              placeholder="Search chats by title..."
               className={`w-full rounded-lg pl-8 pr-7 py-1.5 text-xs transition-colors focus:outline-none accent-focus-border ${
                 theme === 'Minimalist Light'
                   ? 'bg-neutral-100 border border-neutral-300 text-neutral-900 placeholder-neutral-400 focus:bg-white'
                   : 'bg-[#141414] border border-[#262626] text-white placeholder-neutral-500'
               }`}
-              aria-label="Search noodles by title"
+              aria-label="Search chats by title"
             />
             <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-500 text-xs pointer-events-none">
               🔍
@@ -2699,11 +3263,11 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
         <div className="flex-1 overflow-y-auto space-y-1" onScroll={handleChatTitleMouseLeave}>
           {visibleChats.length === 0 ? (
             <div className="text-sm text-neutral-500 p-2 italic">
-              {isIncognito ? 'No incognito noodles yet' : 'No noodle history yet'}
+              {isIncognito ? 'No incognito chats yet' : 'No chat history yet'}
             </div>
           ) : filteredChats.length === 0 ? (
             <div className="text-xs text-neutral-500 p-2 italic text-center space-y-1.5">
-              <div>No noodles matching &quot;{historySearchQuery}&quot;</div>
+              <div>No chats matching &quot;{historySearchQuery}&quot;</div>
               <button
                 onClick={() => setHistorySearchQuery('')}
                 className="text-[11px] accent-text hover:underline cursor-pointer"
@@ -2712,61 +3276,82 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
               </button>
             </div>
           ) : (
-            filteredChats.map((c) => (
-              <div
-                key={c.id}
-                onClick={() => handleSelectChat(c.id)}
-                className={`flex items-center justify-between p-2 rounded-lg cursor-pointer text-xs transition-colors ${
-                  activeChatId === c.id
-                    ? theme === 'Minimalist Light'
-                      ? 'bg-neutral-100 text-neutral-900 font-semibold border-l-2 accent-border shadow-xs'
-                      : 'bg-[#222] text-white border-l-2 accent-border'
-                    : theme === 'Minimalist Light'
-                    ? 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
-                    : 'text-neutral-400 hover:bg-[#151515] hover:text-white'
-                }`}
-              >
-                {/* Noodle title with search highlighting and quick preview on hover without selecting [Commented by: Google AI Studio on 29/10/2026 04:00 PM] */}
-                <span
-                  onMouseEnter={(e) => handleChatTitleMouseEnter(c, e)}
-                  onMouseLeave={handleChatTitleMouseLeave}
-                  className="truncate max-w-[170px] accent-hover-text transition-colors"
-                  title="Hover for quick preview"
+            filteredChats.map((c) => {
+              const modeLabel = getChatDisplayModeLabel(c);
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => handleSelectChat(c.id)}
+                  className={`group flex items-center justify-between gap-2 p-2 rounded-lg cursor-pointer text-xs transition-colors ${
+                    activeChatId === c.id
+                      ? theme === 'Minimalist Light'
+                        ? 'bg-neutral-100 text-neutral-900 font-semibold border-l-2 accent-border shadow-xs'
+                        : 'bg-[#222] text-white border-l-2 accent-border'
+                      : theme === 'Minimalist Light'
+                      ? 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                      : 'text-neutral-400 hover:bg-[#151515] hover:text-white'
+                  }`}
                 >
-                  {highlightSearchMatch(c.title || 'Untitled Noodle', historySearchQuery)}
-                </span>
-                <div className="flex items-center gap-1.5 opacity-60 hover:opacity-100">
-                  <span onClick={(e) => handleRenameChat(c.id, e)} title="Rename">
-                    ✏️
+                  {/* Chat title with search highlighting and quick preview on hover without selecting [Commented by: Google AI Studio on 30/11/2026 17:30] */}
+                  <span
+                    onMouseEnter={(e) => handleChatTitleMouseEnter(c, e)}
+                    onMouseLeave={handleChatTitleMouseLeave}
+                    className="truncate flex-1 min-w-0 accent-hover-text transition-colors"
+                    title="Hover for quick preview"
+                  >
+                    {highlightSearchMatch(c.title || 'Untitled Chat', historySearchQuery)}
                   </span>
-                  <span onClick={(e) => handleTogglePin(c.id, e)} title={c.pinned ? 'Unpin' : 'Pin'}>
-                    {c.pinned ? '📍' : '📌'}
+                  {/* Non-hover creation mode tag ('Chat' | 'Agent' | 'Voice') styled with Settings accent color [Commented by: Google AI Studio on 30/11/2026 17:30] */}
+                  <span
+                    className="group-hover:hidden shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold border accent-soft-box leading-none select-none"
+                    aria-label={`Created in ${modeLabel} mode`}
+                  >
+                    {modeLabel}
                   </span>
-                  <span onClick={(e) => handleDeleteChat(c.id, e)} title="Delete">
-                    🗑️
-                  </span>
+                  {/* Action buttons revealed strictly on pointer hover over a chat item [Commented by: Google AI Studio on 30/11/2026 17:30] */}
+                  <div className="hidden group-hover:flex items-center gap-1.5 shrink-0 opacity-75 hover:opacity-100">
+                    <span onClick={(e) => handleRenameChat(c.id, e)} title="Rename">
+                      ✏️
+                    </span>
+                    <span onClick={(e) => handleTogglePin(c.id, e)} title={c.pinned ? 'Unpin' : 'Pin'}>
+                      {c.pinned ? '📍' : '📌'}
+                    </span>
+                    <span onClick={(e) => handleDeleteChat(c.id, e)} title="Delete">
+                      🗑️
+                    </span>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
-        {/* Sidebar Bottom Controls */}
-        <div className={`border-t pt-4 mt-auto flex flex-col gap-2.5 ${
+        {/* Sidebar Bottom Controls: Clear History slightly raised with accent-filled Openrouter Credits Used box directly below [Commented by: Google AI Studio on 30/11/2026 17:30] */}
+        <div className={`border-t pt-2.5 mt-auto flex flex-col gap-2 ${
           theme === 'Minimalist Light' ? 'border-neutral-200' : 'border-[#262626]'
         }`}>
           <button
             onClick={handleClearChatHistory}
-            className="w-full bg-[#dc2626] hover:bg-red-700 text-white font-bold py-[10px] px-3 rounded-[6px] text-xs transition-colors cursor-pointer"
+            title={isIncognito ? 'Clear Incognito History' : 'Clear unpinned chat history'}
+            className="w-full bg-[#dc2626] hover:bg-red-700 text-white font-bold py-[8.5px] px-3 rounded-[6px] text-xs transition-colors cursor-pointer"
           >
-            {isIncognito ? 'Clear Incognito History' : 'Clear Noodle History'}
+            Clear History
           </button>
 
-          {/* Render Settings button for signed-in users or 'About nanobot' button in exact same position for non-signed-in users  [Commented by: Google AI Studio on 20/10/2026 11:32 PM] */}
+          <div
+            role="status"
+            aria-live="polite"
+            title="Daily requests sent to OpenRouter with your API key (resets automatically at 00:00 UTC)"
+            className="w-full accent-btn font-bold py-[8.5px] px-3 rounded-[6px] text-xs text-center select-none shadow-xs"
+          >
+            Openrouter Credits Used: {openRouterCreditsUsed}
+          </div>
+
+          {/* Render Settings button for signed-in users or 'About nanobot' button in exact same position for non-signed-in users [Commented by: Google AI Studio on 30/11/2026 17:30] */}
           {currentUser ? (
             <button
               onClick={() => setIsSettingsOpen(true)}
-              className={`w-full font-bold py-[10px] px-3 rounded-[6px] text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 ${
+              className={`w-full font-bold py-[8.5px] px-3 rounded-[6px] text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 ${
                 theme === 'Minimalist Light'
                   ? 'bg-white border border-neutral-300 hover:border-neutral-500 text-neutral-800 hover:bg-neutral-50 shadow-xs'
                   : 'bg-black border border-[#333] hover:border-neutral-500 text-white'
@@ -2778,7 +3363,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           ) : (
             <button
               onClick={() => setIsAboutModalOpen(true)}
-              className={`w-full font-bold py-[10px] px-3 rounded-[6px] text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 ${
+              className={`w-full font-bold py-[8.5px] px-3 rounded-[6px] text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 ${
                 theme === 'Minimalist Light'
                   ? 'bg-white border border-neutral-300 hover:border-neutral-500 text-neutral-800 hover:bg-neutral-50 shadow-xs'
                   : 'bg-black border border-[#333] hover:border-neutral-500 text-white'
@@ -2793,7 +3378,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
       {/* MAIN VIEWPORT */}
       {/* When mobile sidebar is opened, this sidebar button rides on top with z-50 in the top-right, while all other buttons, chat box, and text disappear  [Commented by: Google AI Studio on 21/10/2026 05:45 PM] */}
       <main className="flex-1 relative flex flex-col items-center h-full overflow-hidden">
-        {/* Top Controls (Left: Sidebar Toggle & New Noodle; positioned in top-right aligned with History divider line on mobile when sidebar is open) */}
+        {/* Top Controls (Left: Sidebar Toggle & New Chat; positioned in top-right aligned with History divider line on mobile when sidebar is open) [Commented by: Google AI Studio on 30/11/2026 17:30] */}
         {/* Moved button a bit upwards on mobile with max-sm:top-[11px] to perfectly align bottom edge with divider line under History text  [Commented by: Google AI Studio on 21/10/2026 06:08 PM] */}
         <div className={`absolute ${
           sidebarOpen ? 'max-sm:top-[11px] max-sm:right-[15px] max-sm:left-auto top-4 left-4' : 'top-4 left-4'
@@ -2822,14 +3407,14 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                 ? 'border-neutral-300 text-neutral-800 hover:border-neutral-500 hover:bg-neutral-100'
                 : 'border-[#333] text-white hover:border-neutral-500'
             }`}
-            title="New Noodle"
-            aria-label="New Noodle"
+            title="New Chat"
+            aria-label="New Chat"
           >
             💬
           </button>
         </div>
 
-        {/* Top-Middle Workspace Mode Switcher ('Chat', 'Agent', 'Voice') visible in new chat interface [Commented by: Google AI Studio on 28/11/2026 06:55] */}
+        {/* Top-Middle Workspace Mode Switcher ordered 'Chat', 'Voice', 'Agent' in new chat interface [Commented by: Google AI Studio on 03/12/2026 14:57] */}
         {!activeChat && !sharedChatView && !hasVoiceSessionStarted && (
           <div
             role="tablist"
@@ -2860,6 +3445,25 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             >
               Chat
             </button>
+            {/* Moved Voice mode tab between Chat and Agent per user layout preference [Commented by: Google AI Studio on 03/12/2026 14:57] */}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'voice'}
+              onClick={() => {
+                setVoiceError(null);
+                setWorkspaceMode('voice');
+              }}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                workspaceMode === 'voice'
+                  ? 'accent-btn shadow-xs'
+                  : theme === 'Minimalist Light'
+                  ? 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100'
+                  : 'text-neutral-400 hover:text-white hover:bg-[#1a1a1a]'
+              }`}
+            >
+              Voice
+            </button>
             <button
               type="button"
               role="tab"
@@ -2879,33 +3483,15 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             >
               Agent
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={workspaceMode === 'voice'}
-              onClick={() => {
-                setVoiceError(null);
-                setWorkspaceMode('voice');
-              }}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                workspaceMode === 'voice'
-                  ? 'accent-btn shadow-xs'
-                  : theme === 'Minimalist Light'
-                  ? 'text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100'
-                  : 'text-neutral-400 hover:text-white hover:bg-[#1a1a1a]'
-              }`}
-            >
-              Voice
-            </button>
           </div>
         )}
 
         {/* Top-Right Controls */}
-        {/* Responsive layout placing 'Import Shared Noodle' below 'Sign In' and 'Sign Up' on mobile to prevent button overlap [Commented by: Google AI Studio on 30/10/2026 11:00 PM] */}
+        {/* Responsive layout placing 'Import Shared Chat' below 'Sign In' and 'Sign Up' on mobile to prevent button overlap [Commented by: Google AI Studio on 30/11/2026 17:30] */}
         <div className={`absolute top-3.5 right-3.5 sm:top-4 sm:right-4 flex items-center gap-2 z-30 ${
           sidebarOpen ? 'max-sm:hidden' : ''
         }`}>
-          {/* Signed-Out View: 'Import Shared Noodle' placed cleanly below 'Sign In' and 'Sign Up' on mobile screens to prevent overlapping */}
+          {/* Signed-Out View: 'Import Shared Chat' placed cleanly below 'Sign In' and 'Sign Up' on mobile screens to prevent overlapping */}
           {!currentUser ? (
             <div className="flex flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
               <div className="flex items-center gap-1.5 sm:gap-2 order-1 sm:order-2">
@@ -2941,15 +3527,15 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                     : 'bg-black border border-[#333] hover:border-neutral-500 text-white'
                 }`}
               >
-                Import Shared Noodle
+                Import Shared Chat
               </button>
             </div>
           ) : (!activeChat || activeChat.messages.length === 0) ? (
-            /* Signed-In New Noodle (0 messages): borderless three-dot menu with Incognito Noodle and Import Noodle */
+            /* Signed-In New Chat (0 messages): borderless three-dot menu with Incognito Chat and Import Chat */
             <div className="relative">
               <button
                 type="button"
-                onClick={() => setIsNewNoodleMenuOpen((prev) => !prev)}
+                onClick={() => setIsNewChatMenuOpen((prev) => !prev)}
                 className="p-1.5 text-neutral-400 hover:text-white border-none outline-none focus:outline-none cursor-pointer text-xl leading-none transition-colors select-none tracking-widest"
                 title="Menu"
                 aria-label="Menu"
@@ -2957,15 +3543,15 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                 ···
               </button>
 
-              {isNewNoodleMenuOpen && (
+              {isNewChatMenuOpen && (
                 <div className={`absolute right-0 top-full mt-2 w-52 rounded-xl py-2 px-1 text-xs shadow-2xl z-50 border ${
                   theme === 'Minimalist Light'
                     ? 'bg-white border-neutral-200 text-neutral-800'
                     : 'bg-[#141414] border-[#2b2b2b] text-neutral-200'
                 }`}>
-                  {/* Incognito Noodle switch persisting mode flag locally without deleting incognito history on toggle off [Commented by: Google AI Studio on 28/11/2026 07:32] */}
+                  {/* Incognito Chat switch persisting mode flag locally without deleting incognito history on toggle off [Commented by: Google AI Studio on 30/11/2026 17:30] */}
                   <div className="flex items-center justify-between px-3 py-2 hover:bg-neutral-800/40 rounded-lg">
-                    <span className="font-medium">Incognito Noodle</span>
+                    <span className="font-medium">Incognito Chat</span>
                     <button
                       type="button"
                       role="switch"
@@ -2989,26 +3575,26 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                     </button>
                   </div>
 
-                  {/* Direct Import Noodle URL trigger [Commented by: Google AI Studio on 30/10/2026 11:00 PM] */}
+                  {/* Direct Import Chat URL trigger [Commented by: Google AI Studio on 30/11/2026 17:30] */}
                   <button
                     type="button"
                     onClick={() => {
-                      setIsNewNoodleMenuOpen(false);
+                      setIsNewChatMenuOpen(false);
                       setIsProvideUrlModalOpen(true);
                     }}
                     className="w-full text-left px-3 py-2 hover:bg-neutral-800/40 rounded-lg font-medium cursor-pointer transition-colors"
                   >
-                    Import Noodle
+                    Import Chat
                   </button>
                 </div>
               )}
             </div>
           ) : (
-            /* Signed-In Running Noodle (>0 messages): borderless three-dot menu with Share (disabled notice in Incognito) and Export as JSON */
+            /* Signed-In Running Chat (>0 messages): borderless three-dot menu with Share (disabled notice in Incognito) and Export as JSON */
             <div className="relative">
               <button
                 type="button"
-                onClick={() => setIsRunningNoodleMenuOpen((prev) => !prev)}
+                onClick={() => setIsRunningChatMenuOpen((prev) => !prev)}
                 className="p-1.5 text-neutral-400 hover:text-white border-none outline-none focus:outline-none cursor-pointer text-xl leading-none transition-colors select-none tracking-widest"
                 title="Menu"
                 aria-label="Menu"
@@ -3016,7 +3602,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                 ···
               </button>
 
-              {isRunningNoodleMenuOpen && (
+              {isRunningChatMenuOpen && (
                 <div className={`absolute right-0 top-full mt-2 w-60 rounded-xl py-2 px-1 text-xs shadow-2xl z-50 border ${
                   theme === 'Minimalist Light'
                     ? 'bg-white border-neutral-200 text-neutral-800'
@@ -3025,7 +3611,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                   <button
                     type="button"
                     onClick={() => {
-                      setIsRunningNoodleMenuOpen(false);
+                      setIsRunningChatMenuOpen(false);
                       handleShareActiveChat();
                     }}
                     disabled={isSharing}
@@ -3055,7 +3641,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                     <button
                       type="button"
                       onClick={() => {
-                        setIsRunningNoodleMenuOpen(false);
+                        setIsRunningChatMenuOpen(false);
                         requestRevokeShareForChat(activeChat);
                       }}
                       disabled={isRevokingShare}
@@ -3071,7 +3657,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                   <button
                     type="button"
                     onClick={() => {
-                      setIsRunningNoodleMenuOpen(false);
+                      setIsRunningChatMenuOpen(false);
                       handleExportActiveChat();
                     }}
                     className="w-full text-left px-3 py-2 hover:bg-neutral-800/40 rounded-lg font-medium cursor-pointer transition-colors flex items-center gap-2"
@@ -3094,14 +3680,18 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           </div>
         )}
 
-        {/* Main Heading (Visible in zero state matching 19vh and 3.5rem) */}
+        {/* Main Heading showing 'nanobot' in Chat mode, 'nanobot Voice' in Voice mode, and 'nanoAgent' in Agent mode [Commented by: Google AI Studio on 03/12/2026 14:57] */}
         {!activeChat && !sharedChatView && !hasVoiceSessionStarted && !isListeningVoice && (
-          <h1 className={`absolute top-[19vh] text-[3.5rem] font-bold font-serif tracking-tight pointer-events-none select-none transition-colors ${
+          <h1 className={`absolute top-[19vh] text-[2.5rem] sm:text-[3.5rem] font-bold font-serif tracking-tight text-center whitespace-nowrap px-4 pointer-events-none select-none transition-colors ${
             sidebarOpen ? 'max-sm:hidden' : ''
           } ${
             theme === 'Minimalist Light' ? 'text-neutral-900' : 'text-white'
           }`}>
-            nanobot
+            {workspaceMode === 'voice'
+              ? 'nanobot Voice'
+              : workspaceMode === 'agent'
+                ? 'nanoAgent'
+                : 'nanobot'}
           </h1>
         )}
 
@@ -3122,11 +3712,11 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             <div className="p-4 rounded-xl border accent-soft-box flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-2 animate-in fade-in duration-200">
               <div className="space-y-1">
                 <div className="text-xs font-semibold flex items-center gap-1.5">
-                  <span>🔗 Shared Noodle (Read-Only):</span>
+                  <span>🔗 Shared Chat (Read-Only):</span>
                   <span className="font-bold">{sharedChatView.title}</span>
                 </div>
                 <div className="text-[11px] opacity-85 leading-relaxed">
-                  {SHARED_NOODLE_PRIVACY_DISCLOSURE}
+                  {SHARED_CHAT_PRIVACY_DISCLOSURE}
                   {sharedChatView.expires_at && !Number.isNaN(Date.parse(sharedChatView.expires_at))
                     ? ` (Expires ${new Date(sharedChatView.expires_at).toLocaleDateString()})`
                     : ''}
@@ -3414,12 +4004,12 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
         </div>
 
         {/* Composer Wrap (moves smoothly down when active chat or Voice session is active) [Commented by: Google AI Studio on 28/11/2026 06:55] */}
-        {/* Moved chat box slightly downwards to top-[34vh] so the neon aura does not touch the nanobot title text  [Commented by: Google AI Studio on 21/10/2026 06:17 PM] */}
+        {/* Adjusted active bottom position to accommodate small AI accuracy disclaimer cleanly across Chat, Agent, and Voice modes [Commented by: Google AI Studio on 30/11/2026 17:30] */}
         <div
           className={`absolute left-1/2 -translate-x-1/2 w-full max-w-[750px] px-4 transition-all duration-300 z-20 ${
             sidebarOpen ? 'max-sm:hidden' : ''
           } ${
-            activeChat || sharedChatView || hasVoiceSessionStarted || isListeningVoice ? 'bottom-[45px]' : 'top-[34vh]'
+            activeChat || sharedChatView || hasVoiceSessionStarted || isListeningVoice || isGenerating ? 'bottom-[20px]' : 'top-[34vh]'
           }`}
         >
           {/* Auto-scroll Snap Button: Appears when user scrolls up during active streaming; clicking snaps to bottom and activates auto-scroll */}
@@ -3502,7 +4092,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           )}
           {isLoadingSharedChat && (
             <div className="mb-2 px-3 py-1.5 rounded-lg bg-blue-950/70 border border-blue-700/60 text-blue-200 text-xs shadow-lg">
-              Loading shared noodle snapshot...
+              Loading shared chat snapshot...
             </div>
           )}
           {shareStatusNotice && (
@@ -3578,7 +4168,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                     )}
                   </div>
                   <div className="text-[10.5px] opacity-80 leading-snug">
-                    {SHARED_NOODLE_PRIVACY_DISCLOSURE}
+                    {SHARED_CHAT_PRIVACY_DISCLOSURE}
                   </div>
                 </>
               )}
@@ -3600,7 +4190,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                 : 'bg-[#111] border-[#333] text-neutral-300'
             }`}>
               <span className="text-xs">
-                Viewing a read-only shared noodle. Sign in and click Continue this chat to fork an independent copy.
+                Viewing a read-only shared chat. Sign in and click Continue this chat to fork an independent copy.
               </span>
               <button
                 type="button"
@@ -4047,6 +4637,17 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             </div>
           </div>
           )}
+
+          {/* Small disclaimer shown below the composer / Voice controls once chatting starts across Chat, Agent, and Voice modes [Commented by: Google AI Studio on 30/11/2026 17:30] */}
+          {(activeChat || sharedChatView || hasVoiceSessionStarted || isListeningVoice || isGenerating) && (
+            <p
+              className={`mt-2 text-center text-[11px] leading-tight select-none ${
+                theme === 'Minimalist Light' ? 'text-neutral-500' : 'text-neutral-400'
+              }`}
+            >
+              nanobot is AI and may make mistakes
+            </p>
+          )}
         </div>
       </main>
 
@@ -4060,7 +4661,19 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           onSwitchMode={(mode) => setAuthModalMode(mode)}
           onSuccess={(user, secret) => {
             setCurrentUser(user);
-            setPasswordSecret(secret);
+            // Only treat login password as encryption secret when credential decryption succeeded; otherwise surface recovery guidance [Commented by: Google AI Studio on 03/12/2026 15:22]
+            if (user.credential_status?.state === 'decryption_failed') {
+              setPasswordSecret('');
+              setCryptoKey(null);
+              setHistoryNotice(
+                user.credential_status.message ||
+                  'Signed in, but your encrypted credentials could not be unlocked. Open Settings > Account for password-based recovery or to reauthenticate.'
+              );
+              setIsSettingsOpen(true);
+            } else {
+              setPasswordSecret(secret);
+              setHistoryNotice(null);
+            }
             if (user.theme) setTheme(user.theme);
           }}
         />
@@ -4101,8 +4714,8 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             setIsIncognito(false);
             setIncognitoModeFlagLocally(false);
             setIsSettingsOpen(false);
-            setIsNewNoodleMenuOpen(false);
-            setIsRunningNoodleMenuOpen(false);
+            setIsNewChatMenuOpen(false);
+            setIsRunningChatMenuOpen(false);
             setIsProvideUrlModalOpen(false);
             setProvideUrlInput('');
             setImportUrlError(null);
@@ -4298,7 +4911,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             </div>
 
             <p className="text-xs text-neutral-400 leading-relaxed">
-              Paste a shared noodle link to view a public snapshot{currentUser ? ' or import an independent copy into your browser-local encrypted history' : ''}.
+              Paste a shared chat link to view a public snapshot{currentUser ? ' or import an independent copy into your browser-local encrypted history' : ''}.
             </p>
 
             {importUrlError && (

@@ -80,7 +80,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 <strong>i. Account &amp; authentication data (Supabase):</strong> Your username, authentication record, encrypted API keys, and connected add-on permissions are managed through your account backend.
               </li>
               <li>
-                <strong>ii. Shared Noodles (Cloudflare):</strong> Snapshots you explicitly choose to share are stored in Cloudflare for public link access (up to 30 days, or until you revoke the link).
+                <strong>ii. Shared Chats (Cloudflare):</strong> Snapshots you explicitly choose to share are stored in Cloudflare for public link access (up to 30 days, or until you revoke the link).
               </li>
               <li>
                 <strong>iii. Regular chats (Browser localStorage):</strong> Stored locally in this browser&apos;s localStorage (and encrypted with your account password when signed in) — never synchronized or backed up to Supabase.

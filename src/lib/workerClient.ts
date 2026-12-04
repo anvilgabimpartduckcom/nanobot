@@ -1,4 +1,4 @@
-// Cloudflare Worker REST API client for shared noodles, MCP add-ons, account deletion, admin actions, and preferences with Supabase Bearer authentication [Commented by: Google AI Studio on 28/11/2026 07:30]
+// Cloudflare Worker REST API client for shared chats, MCP add-ons, account deletion, admin actions, credits tracking, and preferences with Supabase Bearer authentication [Commented by: Google AI Studio on 30/11/2026 17:27]
 
 import { supabase } from './supabase';
 
@@ -87,6 +87,14 @@ export interface WorkerUserPreferences {
   updated_at?: string;
 }
 
+// Daily OpenRouter credit request counter payload synced with backend 00:00 UTC reset schedule [Commented by: Google AI Studio on 30/11/2026 17:27]
+export interface WorkerOpenRouterCredits {
+  creditsUsed: number;
+  usageDateUtc: string;
+  nextResetAtUtc: string;
+  resetScheduleUtc: string;
+}
+
 
 // Safely resolve Worker base URL across both Vite browser runtime and Node tsx verification scripts [Commented by: Google AI Studio on 28/11/2026 07:36]
 const workerMetaEnv =
@@ -107,7 +115,7 @@ async function getSupabaseAccessToken(): Promise<string | null> {
     if (error || !session) return null;
     return session.access_token || null;
   } catch (err) {
-    console.warn('Failed to retrieve Supabase session access token:', err);
+    console.warn('Failed to retrieve Supabase session access token:', err instanceof Error ? err.name : 'SessionTokenError');
     return null;
   }
 }
@@ -181,7 +189,7 @@ async function workerFetch<T>(
     };
   } catch (err: unknown) {
     const error = err as Error;
-    console.warn('Cloudflare Worker network request notice:', error);
+    console.warn('Cloudflare Worker network request notice:', error instanceof Error ? error.name : 'NetworkError');
     return {
       success: false,
       error: `Network connection to Cloudflare Worker failed: ${error.message}`,
@@ -260,13 +268,13 @@ export const workerClient = {
             }
           } catch {}
         }
-        return { success: false, error: parsedError || `Failed to load shared noodle (${res.status})` };
+        return { success: false, error: parsedError || `Failed to load shared chat (${res.status})` };
       }
       const data = await res.json();
       return data;
     } catch (e: unknown) {
       const err = e as Error;
-      return { success: false, error: err.message || 'Network error loading shared noodle.' };
+      return { success: false, error: err.message || 'Network error loading shared chat.' };
     }
   },
 
@@ -397,6 +405,21 @@ export const workerClient = {
     return workerFetch<{ preferences: WorkerUserPreferences }>('/api/preferences', {
       method: 'PUT',
       body: JSON.stringify(updates),
+    });
+  },
+
+  // Retrieve today's OpenRouter request count from backend (resets automatically at 00:00 UTC) [Commented by: Google AI Studio on 30/11/2026 17:27]
+  async getOpenRouterCredits(): Promise<WorkerApiResponse<WorkerOpenRouterCredits>> {
+    return workerFetch<WorkerOpenRouterCredits>('/api/openrouter/credits', {
+      method: 'GET',
+    });
+  },
+
+  // Atomically increment user's daily OpenRouter request count in Cloudflare D1 [Commented by: Google AI Studio on 30/11/2026 17:27]
+  async incrementOpenRouterCredits(count: number = 1): Promise<WorkerApiResponse<WorkerOpenRouterCredits>> {
+    return workerFetch<WorkerOpenRouterCredits>('/api/openrouter/credits/increment', {
+      method: 'POST',
+      body: JSON.stringify({ count }),
     });
   },
 };

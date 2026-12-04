@@ -274,7 +274,8 @@ END $$;
 CREATE TABLE IF NOT EXISTS public.conversations (
     id TEXT PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid()::text,
     user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL DEFAULT 'New Noodle',
+    -- Standardized default conversation title as Chat [Commented by: Google AI Studio on 30/11/2026 17:37]
+    title TEXT NOT NULL DEFAULT 'New Chat',
     pinned BOOLEAN NOT NULL DEFAULT FALSE,
     share_id TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
@@ -425,7 +426,7 @@ BEGIN
     VALUES (
         v_conv_id,
         v_user_id,
-        COALESCE(p_title, 'New Noodle'),
+        COALESCE(p_title, 'New Chat'),
         COALESCE(p_pinned, FALSE),
         p_share_id,
         COALESCE(p_updated_at, now())

@@ -21,3 +21,30 @@ SUPABASE_URL = "https://kyluvwlbdtovuwpmakep.supabase.co"
 # npx wrangler secret put MCP_ENCRYPTION_SECRET # [Commented by: Google AI Studio on 31/10/2026 11:05 AM]
 # npx wrangler secret put SUPABASE_SERVICE_ROLE_KEY # [Commented by: Google AI Studio on 04/11/2026 05:23 PM]
 # npx wrangler secret put ADMIN_USER_ID # [Commented by: Google AI Studio at 27/11/2026 21:10]
+
+# Optional Cloudflare Workers Rate Limiting API bindings for globally distributed edge enforcement [Commented by: Google AI Studio on 04/12/2026 16:28]
+# Note: The Worker safely enforces bounded per-isolate fallback limits when these bindings are absent.
+# To enable Cloudflare edge-wide rate limiting (requires Wrangler >= 4.36.0 and account namespace configuration),
+# uncomment and assign unique numeric namespace_id values for your Cloudflare account:
+#
+# [[ratelimits]]
+# name = "RATE_LIMITER_PUBLIC"
+# namespace_id = "1001"
+# [ratelimits.simple]
+# limit = 30
+# period = 60
+#
+# [[ratelimits]]
+# name = "RATE_LIMITER_SHARE_WRITE"
+# namespace_id = "1002"
+# [ratelimits.simple]
+# limit = 20
+# period = 60
+#
+# [[ratelimits]]
+# name = "RATE_LIMITER_API"
+# namespace_id = "1003"
+# [ratelimits.simple]
+# limit = 60
+# period = 60
+

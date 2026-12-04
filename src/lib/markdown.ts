@@ -28,6 +28,9 @@ function getSafeExternalImageLink(value: unknown): string {
   }
   try {
     const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      return '';
+    }
     return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
   } catch {
     return '';
@@ -116,15 +119,22 @@ export function escapeHtml(value: unknown): string {
   });
 }
 
+// Validate external HTTP(S) URLs strictly, rejecting alternate schemes and embedded userinfo [Commented by: Google AI Studio on 30/11/2026 17:18]
 export function safeUrl(value: unknown): string {
   try {
     let str = String(value ?? '').trim();
-    if (!str) return '';
+    if (!str || /[\u0000-\u001f\u007f]/.test(str)) return '';
+    // Reject explicit non-HTTP(S) schemes such as javascript:, data:, vbscript:, file: before normalization
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(str) && !/^https?:\/\//i.test(str)) {
+      return '';
+    }
     if (!/^https?:\/\//i.test(str) && !str.startsWith('//')) {
       str = 'https://' + str;
     }
-    const u = new URL(str, window.location.href);
-    return /^https?:$/.test(u.protocol) ? u.href : '';
+    const baseHref = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://localhost/';
+    const u = new URL(str, baseHref);
+    if (u.username || u.password) return '';
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : '';
   } catch {
     return '';
   }
@@ -150,7 +160,8 @@ export function markdownToHtml(value: unknown): string {
           throwOnError: false
         });
       } catch (e) {
-        console.error('KaTeX rendering error:', e);
+        // Emit only safe error classification in console error [Commented by: Google AI Studio on 30/11/2026 17:54]
+        console.error('KaTeX rendering error:', e instanceof Error ? e.name : 'KatexRenderError');
         return escapeHtml(mathText);
       }
     };
@@ -186,7 +197,8 @@ export function markdownToHtml(value: unknown): string {
     registerMarkdownSanitizerHooks();
     return DOMPurify.sanitize(html, MARKDOWN_DOMPURIFY_CONFIG);
   } catch (error) {
-    console.error('Error in markdownToHtml:', error);
+    // Emit only safe error classification in console error [Commented by: Google AI Studio on 30/11/2026 17:54]
+    console.error('Error in markdownToHtml:', error instanceof Error ? error.name : 'MarkdownRenderError');
     return escapeHtml(String(value ?? ''));
   }
 }

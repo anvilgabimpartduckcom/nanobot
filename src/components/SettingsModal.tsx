@@ -10,7 +10,9 @@ import {
   signOutSupabase,
   deleteUserAccountFromSupabase,
   updateAccountPasswordInSupabase,
-  updateUserProfileInSupabase
+  updateUserProfileInSupabase,
+  unlockProfileCredentials,
+  isEncryptedCredentialValue,
 } from '../lib/supabase';
 import { MCP_PLUGINS, PluginDefinition } from '../lib/plugins';
 import { deriveKeyFromPassword, encryptText, decryptText } from '../lib/crypto';
@@ -147,11 +149,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .catch(() => {});
   };
 
-  // Account Tab form fields
+  // Account Tab form fields (never populate raw enc: ciphertext into editable inputs) [Commented by: Google AI Studio on 03/12/2026 15:22]
   const [username, setUsername] = useState(user.username);
-  const [password, setPassword] = useState(currentPasswordSecret);
-  const [openrouterKey, setOpenrouterKey] = useState(user.openrouter_key);
-  const [tavilyKey, setTavilyKey] = useState(user.tavily_key);
+  const [password, setPassword] = useState(
+    user.credential_status && user.credential_status.state !== 'unlocked' ? '' : currentPasswordSecret
+  );
+  const [openrouterKey, setOpenrouterKey] = useState(
+    isEncryptedCredentialValue(user.openrouter_key) ? '' : user.openrouter_key
+  );
+  const [tavilyKey, setTavilyKey] = useState(
+    isEncryptedCredentialValue(user.tavily_key) ? '' : user.tavily_key
+  );
+  const [isUnlockingCredentials, setIsUnlockingCredentials] = useState(false);
 
   // Visibility toggles for masked fields in Account Settings [Commented by: Google AI Studio on 30/10/2026 10:50 PM]
   const [showPassword, setShowPassword] = useState(false);
@@ -172,9 +181,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   // AI Configuration Tab
-  const [customInstructions, setCustomInstructions] = useState(user.ai_instructions || '');
+  const [customInstructions, setCustomInstructions] = useState(
+    user.ai_instructions && !isEncryptedCredentialValue(user.ai_instructions) ? user.ai_instructions : ''
+  );
   const [instructionsSavedNotice, setInstructionsSavedNotice] = useState(false);
   const [modelTraining, setModelTraining] = useState(user.model_training ?? true);
+
+  // Sync Account/AI fields cleanly when modal opens or user unlock state changes [Commented by: Google AI Studio on 03/12/2026 15:22]
+  useEffect(() => {
+    if (!isOpen) return;
+    setUsername(user.username);
+    setPassword(
+      user.credential_status && user.credential_status.state !== 'unlocked' ? '' : currentPasswordSecret
+    );
+    setOpenrouterKey(isEncryptedCredentialValue(user.openrouter_key) ? '' : user.openrouter_key);
+    setTavilyKey(isEncryptedCredentialValue(user.tavily_key) ? '' : user.tavily_key);
+    setCustomInstructions(
+      user.ai_instructions && !isEncryptedCredentialValue(user.ai_instructions) ? user.ai_instructions : ''
+    );
+    setModelTraining(user.model_training ?? true);
+  }, [isOpen, user.id, user.credential_status?.state, currentPasswordSecret]);
 
   // Plugins Tab
   const [connectedPlugins, setConnectedPlugins] = useState<Record<string, boolean>>(
@@ -235,7 +261,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setLiveMcpConnections(map);
       }
     } catch (e) {
-      console.warn('Failed to fetch live MCP tools:', e);
+      console.warn('Failed to fetch live MCP tools:', e instanceof Error ? e.name : 'McpFetchError');
     } finally {
       setIsLoadingMcp(false);
     }
@@ -432,46 +458,109 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!isOpen) return null;
 
+  // Unlock locked/failed encrypted credentials in memory using entered password without modifying DB values [Commented by: Google AI Studio on 03/12/2026 15:22]
+  const handleUnlockCredentials = async () => {
+    const candidateSecret = password.trim();
+    if (!candidateSecret) {
+      setStatusMessage('Error: Enter your account password above to unlock your encrypted credentials.');
+      return;
+    }
+
+    setIsUnlockingCredentials(true);
+    setStatusMessage(null);
+    try {
+      const res = await unlockProfileCredentials(user.id, candidateSecret);
+      if (res.unlocked && res.user) {
+        setOpenrouterKey(res.user.openrouter_key);
+        setTavilyKey(res.user.tavily_key);
+        setCustomInstructions(res.user.ai_instructions || '');
+        onUpdateUser(res.user, candidateSecret);
+        setStatusMessage('✓ Credentials unlocked securely for this session.');
+        setTimeout(() => setStatusMessage(null), 3500);
+      } else {
+        if (res.user) {
+          onUpdateUser(res.user);
+        }
+        setStatusMessage(
+          `Error: ${res.error || 'Credentials could not be unlocked. Check your encryption password or sign out and reauthenticate.'}`
+        );
+      }
+    } catch (err: unknown) {
+      console.warn('Credential unlock exception:', err instanceof Error ? err.name : 'UnlockException');
+      setStatusMessage('Error: Credentials could not be unlocked. Verify your password or sign out and reauthenticate.');
+    } finally {
+      setIsUnlockingCredentials(false);
+    }
+  };
+
   // Handle Account Save
-  // Zero-knowledge encryption for updated API credentials before storing in Supabase; strictly fails closed [Commented by: Google AI Studio on 01/11/2026 04:18 PM]
+  // Zero-knowledge encryption for updated API credentials before storing in Supabase; never overwrites locked DB values with empty strings or ciphertext [Commented by: Google AI Studio on 03/12/2026 15:22]
   const handleSaveAccount = async () => {
     setStatusMessage(null);
     try {
-      const secretToUse = password.trim() || currentPasswordSecret;
+      const isCurrentlyLocked = Boolean(user.credential_status && user.credential_status.state !== 'unlocked');
+      const secretToUse = password.trim() || (!isCurrentlyLocked ? currentPasswordSecret : '');
+
+      const trimmedOr = openrouterKey.trim();
+      const trimmedTv = tavilyKey.trim();
+      const trimmedInst = customInstructions.trim();
+
+      if (
+        isEncryptedCredentialValue(trimmedOr) ||
+        isEncryptedCredentialValue(trimmedTv) ||
+        isEncryptedCredentialValue(trimmedInst)
+      ) {
+        setStatusMessage('Error: Encrypted ciphertext cannot be saved directly. Unlock your credentials or enter plaintext keys.');
+        return;
+      }
+
+      const openrouterWasLocked = Boolean(user.credential_status?.openrouterLocked || isEncryptedCredentialValue(user.openrouter_key));
+      const tavilyWasLocked = Boolean(user.credential_status?.tavilyLocked || isEncryptedCredentialValue(user.tavily_key));
+      const instructionsWasLocked = Boolean(user.credential_status?.instructionsLocked || isEncryptedCredentialValue(user.ai_instructions));
+
+      const shouldUpdateOpenRouter = !(openrouterWasLocked && trimmedOr === '');
+      const shouldUpdateTavily = !(tavilyWasLocked && trimmedTv === '');
+      const shouldUpdateInstructions = !(instructionsWasLocked && trimmedInst === '');
+
       const hasPlaintextKeys =
-        (openrouterKey.trim() !== '' && !openrouterKey.trim().startsWith('enc:')) ||
-        (tavilyKey.trim() !== '' && !tavilyKey.trim().startsWith('enc:')) ||
-        (customInstructions.trim() !== '' && !customInstructions.trim().startsWith('enc:'));
+        (shouldUpdateOpenRouter && trimmedOr !== '' && !trimmedOr.startsWith('enc:')) ||
+        (shouldUpdateTavily && trimmedTv !== '' && !trimmedTv.startsWith('enc:')) ||
+        (shouldUpdateInstructions && trimmedInst !== '' && !trimmedInst.startsWith('enc:'));
 
       if (hasPlaintextKeys && !secretToUse) {
         setStatusMessage('Error: Password is required to encrypt your credentials before saving.');
         return;
       }
 
-      let encryptedOr = openrouterKey.trim();
-      let encryptedTv = tavilyKey.trim();
-      let encryptedInst = customInstructions.trim();
+      let encryptedOr = trimmedOr;
+      let encryptedTv = trimmedTv;
+      let encryptedInst = trimmedInst;
 
-      if (secretToUse) {
+      if (secretToUse && hasPlaintextKeys) {
         try {
           const key = await deriveKeyFromPassword(secretToUse, user.salt || 'default_nanobot_salt');
-          if (encryptedOr && !encryptedOr.startsWith('enc:')) {
+          if (shouldUpdateOpenRouter && encryptedOr && !encryptedOr.startsWith('enc:')) {
             encryptedOr = await encryptText(encryptedOr, key, user.salt || 'salt');
           }
-          if (encryptedTv && !encryptedTv.startsWith('enc:')) {
+          if (shouldUpdateTavily && encryptedTv && !encryptedTv.startsWith('enc:')) {
             encryptedTv = await encryptText(encryptedTv, key, user.salt || 'salt');
           }
-          if (encryptedInst && !encryptedInst.startsWith('enc:')) {
+          if (shouldUpdateInstructions && encryptedInst && !encryptedInst.startsWith('enc:')) {
             encryptedInst = await encryptText(encryptedInst, key, user.salt || 'salt');
           }
         } catch (encErr) {
-          console.error('Failed to encrypt credentials on save; failing closed:', encErr);
+          console.error('Failed to encrypt credentials on save; failing closed:', encErr instanceof Error ? encErr.name : 'EncryptionError');
           setStatusMessage('Encryption failed: Credentials could not be encrypted and were not saved.');
           return;
         }
       }
 
-      // Preserve in-memory decrypted credentials while sending only encrypted values to Supabase [Commented by: Google AI Studio at 23/11/2026 22:30]
+      const nextOrLocked = !shouldUpdateOpenRouter;
+      const nextTvLocked = !shouldUpdateTavily;
+      const nextInstLocked = !shouldUpdateInstructions;
+      const anyStillLocked = nextOrLocked || nextTvLocked || nextInstLocked;
+
+      // Preserve in-memory decrypted credentials while never leaking ciphertext or overwriting locked DB columns with empty strings [Commented by: Google AI Studio on 03/12/2026 15:22]
       const updated: UserProfile = {
         ...user,
         username: username.trim(),
@@ -480,11 +569,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         model_training: modelTraining,
         ai_instructions: customInstructions.trim(),
         plugins_connected: connectedPlugins as UserProfile['plugins_connected'],
-        theme: currentTheme
+        theme: currentTheme,
+        credential_status: anyStillLocked
+          ? {
+              state: user.credential_status?.state === 'decryption_failed' ? 'decryption_failed' : 'locked',
+              openrouterLocked: nextOrLocked,
+              tavilyLocked: nextTvLocked,
+              instructionsLocked: nextInstLocked,
+              message: user.credential_status?.message,
+            }
+          : {
+              state: 'unlocked',
+              openrouterLocked: false,
+              tavilyLocked: false,
+              instructionsLocked: false,
+            },
       };
 
       // Update Supabase Auth password only when explicitly changed during an unlocked session, never touching internal auth_email [Commented by: Google AI Studio at 22/11/2026 14:33]
       if (
+        !isCurrentlyLocked &&
         isSupabaseConfigured &&
         supabase &&
         currentPasswordSecret &&
@@ -494,36 +598,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         await updateAccountPasswordInSupabase(password.trim());
       }
 
-      // Update Supabase if configured (encrypt secrets so developer cannot see them)
+      // Update Supabase if configured (encrypt secrets and omit untouched locked columns so DB values are never wiped) [Commented by: Google AI Studio on 03/12/2026 15:22]
       if (isSupabaseConfigured && supabase) {
+        const updatePayload: Record<string, unknown> = {
+          username: updated.username,
+          model_training: updated.model_training,
+          plugins_connected: updated.plugins_connected,
+          theme: currentTheme,
+          updated_at: new Date().toISOString(),
+        };
+
+        if (shouldUpdateOpenRouter && encryptedOr) {
+          updatePayload.openrouter_key = encryptedOr;
+        }
+        if (shouldUpdateTavily && encryptedTv) {
+          updatePayload.tavily_key = encryptedTv;
+        }
+        if (shouldUpdateInstructions) {
+          updatePayload.ai_instructions = encryptedInst;
+        }
+
         const { error: updateErr } = await supabase
           .from('user_profiles')
-          .update({
-            username: updated.username,
-            openrouter_key: encryptedOr,
-            tavily_key: encryptedTv,
-            model_training: updated.model_training,
-            ai_instructions: encryptedInst,
-            plugins_connected: updated.plugins_connected,
-            theme: currentTheme,
-            updated_at: new Date().toISOString()
-          })
+          .update(updatePayload)
           .eq('id', user.id);
 
         if (updateErr) {
-          console.error('Supabase profile update failed:', updateErr.message);
+          // Log only safe Supabase error code instead of raw message [Commented by: Google AI Studio on 30/11/2026 17:54]
+          console.error('Supabase profile update failed:', updateErr.code || 'ProfileUpdateError');
           setStatusMessage(`Error saving to database: ${updateErr.message}`);
           return;
         }
       }
 
       clearLegacyLocalProfileCache();
-      onUpdateUser(updated, secretToUse);
-      setStatusMessage('✓ Account settings saved securely.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      onUpdateUser(updated, anyStillLocked ? undefined : secretToUse);
+      setStatusMessage(
+        anyStillLocked
+          ? '✓ Non-credential changes saved. Locked fields were preserved; click Unlock Credentials to restore encrypted keys.'
+          : '✓ Account settings saved securely.'
+      );
+      setTimeout(() => setStatusMessage(null), 3500);
     } catch (err: unknown) {
       const e = err as Error;
-      console.warn('Account update warning:', e);
+      console.warn('Account update warning:', e instanceof Error ? e.name : 'AccountUpdateError');
       setStatusMessage(`Error: ${e.message}`);
     }
   };
@@ -531,9 +649,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Handle Account Cancel
   const handleCancelAccount = () => {
     setUsername(user.username);
-    setPassword(currentPasswordSecret);
-    setOpenrouterKey(user.openrouter_key);
-    setTavilyKey(user.tavily_key);
+    setPassword(user.credential_status && user.credential_status.state !== 'unlocked' ? '' : currentPasswordSecret);
+    setOpenrouterKey(isEncryptedCredentialValue(user.openrouter_key) ? '' : user.openrouter_key);
+    setTavilyKey(isEncryptedCredentialValue(user.tavily_key) ? '' : user.tavily_key);
+    setCustomInstructions(
+      user.ai_instructions && !isEncryptedCredentialValue(user.ai_instructions) ? user.ai_instructions : ''
+    );
     onClose();
   };
 
@@ -609,13 +730,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  // Keep custom instructions in memory and encrypt before persisting to Supabase, never writing to localStorage [Commented by: Google AI Studio at 23/11/2026 22:30]
+  // Keep custom instructions in memory and encrypt before persisting to Supabase, never overwriting locked instructions or writing ciphertext [Commented by: Google AI Studio on 03/12/2026 15:22]
   const handleInstructionsKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      const secretToUse = password.trim() || currentPasswordSecret;
+      if (isEncryptedCredentialValue(customInstructions)) {
+        setStatusMessage('Error: Encrypted ciphertext cannot be saved directly.');
+        return;
+      }
+      if (user.credential_status?.instructionsLocked && !customInstructions.trim()) {
+        setStatusMessage('Error: Your saved custom instructions are locked. Unlock your credentials in Account Settings first.');
+        setActiveTab('account');
+        return;
+      }
+      const isCurrentlyLocked = Boolean(user.credential_status && user.credential_status.state !== 'unlocked');
+      const secretToUse = password.trim() || (!isCurrentlyLocked ? currentPasswordSecret : '');
       if (customInstructions.trim() !== '' && !customInstructions.trim().startsWith('enc:') && !secretToUse) {
         setStatusMessage('Error: Password is required to encrypt your custom instructions before saving.');
+        setActiveTab('account');
         return;
       }
 
@@ -638,9 +770,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
+      const nextCredentialStatus = user.credential_status
+        ? {
+            ...user.credential_status,
+            instructionsLocked: false,
+            state:
+              user.credential_status.openrouterLocked || user.credential_status.tavilyLocked
+                ? user.credential_status.state
+                : ('unlocked' as const),
+          }
+        : undefined;
+
       const updated: UserProfile = {
         ...user,
-        ai_instructions: customInstructions
+        ai_instructions: customInstructions,
+        credential_status: nextCredentialStatus,
       };
       onUpdateUser(updated);
 
@@ -1031,15 +1175,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {((openrouterKey && openrouterKey.startsWith('enc:')) || (tavilyKey && tavilyKey.startsWith('enc:'))) && (
-                <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-300 flex items-start gap-2">
-                  <span className="text-base leading-none">🔒</span>
-                  <div>
-                    <p className="font-semibold">Session Restored: Credentials Encrypted</p>
-                    <p className="text-amber-200/80 mt-0.5">
-                      Your API keys are zero-knowledge encrypted. Enter your account password above to unlock or update credentials for this session.
-                    </p>
+              {/* Render clear lock or decryption-failure banner with explicit password unlock action [Commented by: Google AI Studio on 03/12/2026 15:22] */}
+              {((user.credential_status && user.credential_status.state !== 'unlocked') ||
+                (openrouterKey && openrouterKey.startsWith('enc:')) ||
+                (tavilyKey && tavilyKey.startsWith('enc:'))) && (
+                <div
+                  className={`p-3 rounded-xl text-xs flex items-start justify-between gap-3 border ${
+                    user.credential_status?.state === 'decryption_failed'
+                      ? 'bg-red-500/10 border-red-500/40 text-red-300'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    <span className="text-base leading-none">
+                      {user.credential_status?.state === 'decryption_failed' ? '⚠️' : '🔒'}
+                    </span>
+                    <div>
+                      <p className="font-semibold">
+                        {user.credential_status?.state === 'decryption_failed'
+                          ? 'Credentials Locked: Decryption Failed'
+                          : 'Session Restored: Credentials Encrypted'}
+                      </p>
+                      <p
+                        className={`mt-0.5 ${
+                          user.credential_status?.state === 'decryption_failed'
+                            ? 'text-red-200/85'
+                            : 'text-amber-200/80'
+                        }`}
+                      >
+                        {user.credential_status?.message ||
+                          'Your API keys are zero-knowledge encrypted. Enter your account password above and unlock credentials, or sign out and reauthenticate.'}
+                      </p>
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleUnlockCredentials}
+                    disabled={isUnlockingCredentials}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 cursor-pointer border transition-colors disabled:opacity-50 ${
+                      user.credential_status?.state === 'decryption_failed'
+                        ? 'bg-red-500/20 hover:bg-red-500/30 border-red-400/40 text-red-100'
+                        : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/40 text-amber-100'
+                    }`}
+                  >
+                    {isUnlockingCredentials ? 'Unlocking...' : 'Unlock Credentials'}
+                  </button>
                 </div>
               )}
 
@@ -1063,6 +1243,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     value={openrouterKey}
                     onChange={(e) => setOpenrouterKey(e.target.value)}
                     onKeyDown={handleCredentialKeyDown}
+                    placeholder={user.credential_status?.openrouterLocked ? 'Locked — unlock above or enter new OpenRouter key' : ''}
                     className={`w-full rounded-xl pl-4 pr-10 py-2.5 focus:outline-none transition-colors select-text ${
                       isLight
                         ? 'bg-neutral-50 border border-neutral-300 text-neutral-900 accent-focus-border focus:bg-white'
@@ -1110,6 +1291,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     value={tavilyKey}
                     onChange={(e) => setTavilyKey(e.target.value)}
                     onKeyDown={handleCredentialKeyDown}
+                    placeholder={user.credential_status?.tavilyLocked ? 'Locked — unlock above or enter new Tavily key' : ''}
                     className={`w-full rounded-xl pl-4 pr-10 py-2.5 focus:outline-none transition-colors select-text ${
                       isLight
                         ? 'bg-neutral-50 border border-neutral-300 text-neutral-900 accent-focus-border focus:bg-white'
@@ -1383,11 +1565,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="block text-sm text-neutral-300 mb-2 font-medium">
                   Provide custom instructions
                 </label>
+                {user.credential_status?.instructionsLocked && (
+                  <div className="mb-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                    🔒 Your saved custom instructions are encrypted and locked. Unlock your credentials in Account Settings before editing so your saved instructions are not overwritten.
+                  </div>
+                )}
                 <textarea
                   value={customInstructions}
                   onChange={(e) => setCustomInstructions(e.target.value)}
                   onKeyDown={handleInstructionsKeyDown}
-                  placeholder="Enter custom instructions for nanobot"
+                  placeholder={
+                    user.credential_status?.instructionsLocked
+                      ? 'Locked — unlock credentials in Account Settings to view or edit'
+                      : 'Enter custom instructions for nanobot'
+                  }
                   rows={6}
                   className="w-full bg-[#141414] border border-[#333] rounded-xl p-4 text-white placeholder-neutral-500 focus:outline-none accent-focus-border text-sm leading-relaxed resize-none"
                 />
@@ -2266,7 +2457,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <strong>i. Account &amp; authentication data (Supabase):</strong> Your username, authentication record, encrypted API keys, and account preferences are stored in your account backend.
                     </li>
                     <li>
-                      <strong>ii. Shared Noodles (Cloudflare):</strong> Snapshots you explicitly choose to share are stored in Cloudflare for public link access (up to 30 days, or until you revoke the link).
+                      <strong>ii. Shared Chats (Cloudflare):</strong> Snapshots you explicitly choose to share are stored in Cloudflare for public link access (up to 30 days, or until you revoke the link).
                     </li>
                     <li>
                       <strong>iii. Connected Add-ons:</strong> Authorized MCP add-on tokens are encrypted on the Cloudflare backend.

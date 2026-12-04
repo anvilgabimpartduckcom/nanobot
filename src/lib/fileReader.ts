@@ -220,7 +220,8 @@ function extractTextFromPdfBuffer(buffer: ArrayBuffer): string {
       if (filtered.length > 50) return filtered.slice(0, 20000);
     }
   } catch (e) {
-    console.warn('PDF client extraction note:', e);
+    // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+    console.warn('PDF client extraction note:', e instanceof Error ? e.name : 'PdfExtractionError');
   }
   return '';
 }
@@ -266,7 +267,8 @@ function extractTextFromOfficeBuffer(buffer: ArrayBuffer, ext: string): string {
       }
     }
   } catch (e) {
-    console.warn('Office extraction note:', e);
+    // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+    console.warn('Office extraction note:', e instanceof Error ? e.name : 'OfficeExtractionError');
   }
   return '';
 }
@@ -355,7 +357,8 @@ export async function analyzeFileWithScript(file: File): Promise<ProcessedFile> 
       }
     }
   } catch (err) {
-    console.warn('File reading error:', err);
+    // Emit only safe error classification in console warning [Commented by: Google AI Studio on 30/11/2026 17:54]
+    console.warn('File reading error:', err instanceof Error ? err.name : 'FileReadError');
     extractedContent = `[File uploaded: ${file.name} (${file.size} bytes)]`;
   }
 

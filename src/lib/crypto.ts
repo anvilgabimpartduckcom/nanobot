@@ -112,7 +112,8 @@ export async function decryptData(ciphertextBase64: string, ivBase64: string, ke
     const decoder = new TextDecoder();
     return decoder.decode(decryptedBuffer);
   } catch (error) {
-    console.error('Decryption failed. Invalid key or corrupted data.', error);
+    // Log only non-secret exception classification on decryption failure [Commented by: Google AI Studio on 30/11/2026 17:18]
+    console.error('Decryption failed. Invalid key or corrupted data.', error instanceof Error ? error.name : 'DecryptionError');
     throw new Error('Unable to decrypt data. Invalid password or corrupted ciphertext.');
   }
 }

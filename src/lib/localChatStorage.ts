@@ -39,6 +39,7 @@ export interface LocalChatSession {
   messages: LocalChatMessage[];
   pinned: boolean;
   updated: number;
+  mode?: 'chat' | 'agent' | 'voice';
   shareId?: string;
 }
 
@@ -158,6 +159,122 @@ export async function saveRegularChatsLocally(
       error: classified.message,
     };
   }
+}
+
+// Merge chat lists from concurrent browser windows/tabs without dropping newly created sessions [Commented by: Google AI Studio on 30/11/2026 17:27]
+export function mergeLocalChatLists(
+  baseList: LocalChatSession[],
+  incomingList: LocalChatSession[]
+): LocalChatSession[] {
+  const byId = new Map<string, LocalChatSession>();
+  for (const item of baseList) {
+    if (item && item.id) {
+      byId.set(item.id, item);
+    }
+  }
+  for (const incoming of incomingList) {
+    if (!incoming || !incoming.id) continue;
+    const existing = byId.get(incoming.id);
+    if (!existing) {
+      byId.set(incoming.id, incoming);
+      continue;
+    }
+    const existingUpdated = typeof existing.updated === 'number' ? existing.updated : 0;
+    const incomingUpdated = typeof incoming.updated === 'number' ? incoming.updated : 0;
+    const existingLen = Array.isArray(existing.messages) ? existing.messages.length : 0;
+    const incomingLen = Array.isArray(incoming.messages) ? incoming.messages.length : 0;
+    if (incomingUpdated > existingUpdated || (incomingUpdated === existingUpdated && incomingLen >= existingLen)) {
+      byId.set(incoming.id, {
+        ...existing,
+        ...incoming,
+        mode: incoming.mode || existing.mode,
+      });
+    } else {
+      byId.set(incoming.id, {
+        ...incoming,
+        ...existing,
+        mode: existing.mode || incoming.mode,
+      });
+    }
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0)
+  );
+}
+
+// Upsert a single chat into a list while keeping all other concurrent sessions intact [Commented by: Google AI Studio on 30/11/2026 17:27]
+export function upsertLocalChatSession(
+  currentList: LocalChatSession[],
+  chat: LocalChatSession
+): LocalChatSession[] {
+  const filtered = currentList.filter((c) => c && c.id && c.id !== chat.id);
+  const next = [chat, ...filtered];
+  return next.sort(
+    (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated || 0) - (a.updated || 0)
+  );
+}
+
+// Serialize per-scope regular chat read-merge-write operations so simultaneous tabs or rapid calls never drop chats [Commented by: Google AI Studio on 30/11/2026 17:27]
+const regularWriteQueues = new Map<string, Promise<unknown>>();
+
+function enqueueRegularWrite<T>(scopeKey: string, task: () => Promise<T>): Promise<T> {
+  const previous = regularWriteQueues.get(scopeKey) || Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  regularWriteQueues.set(
+    scopeKey,
+    next.finally(() => {
+      if (regularWriteQueues.get(scopeKey) === next) {
+        regularWriteQueues.delete(scopeKey);
+      }
+    })
+  );
+  return next;
+}
+
+export async function mutateRegularChatsLocally(
+  mutator: (latestChats: LocalChatSession[]) => LocalChatSession[],
+  opts: {
+    userId?: string | null;
+    cryptoKey?: CryptoKey | null;
+    salt?: string | null;
+  } = {}
+): Promise<LocalPersistenceResult & { chats?: LocalChatSession[] }> {
+  const scopeKey = opts.userId ? `user:${opts.userId}` : 'guest';
+  return enqueueRegularWrite(scopeKey, async () => {
+    const latest = await loadRegularChatsLocally(opts);
+    if (latest.locked) {
+      return {
+        success: false,
+        locked: true,
+        error:
+          latest.error ||
+          'Your encrypted regular chat history is locked. Open Settings > Account and enter your password to unlock before saving regular chats.',
+      };
+    }
+    if (latest.error && latest.hasEncryptedData) {
+      return {
+        success: false,
+        error: latest.error,
+      };
+    }
+    const nextList = mutator(latest.chats);
+    const saveRes = await saveRegularChatsLocally(nextList, opts);
+    return {
+      ...saveRes,
+      chats: saveRes.success ? nextList : latest.chats,
+    };
+  });
+}
+
+export async function upsertRegularChatLocally(
+  chat: LocalChatSession,
+  opts: {
+    userId?: string | null;
+    cryptoKey?: CryptoKey | null;
+    salt?: string | null;
+  } = {}
+): Promise<LocalPersistenceResult & { chats?: LocalChatSession[] }> {
+  return mutateRegularChatsLocally((latest) => upsertLocalChatSession(latest, chat), opts);
 }
 
 // Load regular chats strictly from browser localStorage; never read from Supabase or downgrade encrypted signed-in history [Commented by: Google AI Studio on 28/11/2026 07:25]
@@ -295,6 +412,25 @@ export function saveIncognitoChatsLocally(incognitoChats: LocalChatSession[]): L
       error: classified.message,
     };
   }
+}
+
+// Read-merge-write helpers for incognito chats so concurrent windows never overwrite each other [Commented by: Google AI Studio on 30/11/2026 17:27]
+export function mutateIncognitoChatsLocally(
+  mutator: (latestChats: LocalChatSession[]) => LocalChatSession[]
+): LocalPersistenceResult & { chats?: LocalChatSession[] } {
+  const latest = loadIncognitoChatsLocally();
+  const nextList = mutator(latest.chats);
+  const saveRes = saveIncognitoChatsLocally(nextList);
+  return {
+    ...saveRes,
+    chats: saveRes.success ? nextList : latest.chats,
+  };
+}
+
+export function upsertIncognitoChatLocally(
+  chat: LocalChatSession
+): LocalPersistenceResult & { chats?: LocalChatSession[] } {
+  return mutateIncognitoChatsLocally((latest) => upsertLocalChatSession(latest, chat));
 }
 
 // Restore incognito chats strictly from dedicated localStorage key across page refreshes [Commented by: Google AI Studio on 28/11/2026 07:25]
@@ -515,7 +651,7 @@ export function clearAllLocalChatAndFileData(
         keysToRemove.push(k);
         continue;
       }
-      if (userId && (k.startsWith(`nanobot_file_outputs_${userId}_`) || k.startsWith(`nanobot_migration_`) && k.includes(userId))) {
+      if (userId && (k.startsWith(`nanobot_file_outputs_${userId}_`) || (k.startsWith(`nanobot_migration_`) && k.includes(userId)))) {
         keysToRemove.push(k);
         continue;
       }
@@ -528,6 +664,84 @@ export function clearAllLocalChatAndFileData(
         continue;
       }
     }
+    if (userId) {
+      storage.removeItem(getLocalOpenRouterCreditsKey(userId));
+    }
     keysToRemove.forEach((k) => storage.removeItem(k));
   } catch {}
+}
+
+// OpenRouter free-tier daily credits reset at 00:00 UTC; client helpers keep local count in sync across tabs [Commented by: Google AI Studio on 30/11/2026 17:27]
+export function getLocalOpenRouterCreditsKey(userId?: string | null): string {
+  return `nanobot_or_credits_${userId || 'guest'}`;
+}
+
+export function getOpenRouterUtcResetWindow(now: Date = new Date()): {
+  usageDateUtc: string;
+  nextResetAtUtc: string;
+  msUntilReset: number;
+} {
+  const usageDateUtc = now.toISOString().slice(0, 10);
+  const nextResetDate = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0)
+  );
+  return {
+    usageDateUtc,
+    nextResetAtUtc: nextResetDate.toISOString(),
+    msUntilReset: Math.max(1000, nextResetDate.getTime() - now.getTime()),
+  };
+}
+
+export function loadOpenRouterCreditsLocally(
+  userId?: string | null,
+  now: Date = new Date()
+): { creditsUsed: number; usageDateUtc: string } {
+  const { usageDateUtc } = getOpenRouterUtcResetWindow(now);
+  const storage = getStorage();
+  if (!storage) return { creditsUsed: 0, usageDateUtc };
+
+  try {
+    const raw = storage.getItem(getLocalOpenRouterCreditsKey(userId));
+    if (!raw) return { creditsUsed: 0, usageDateUtc };
+    const parsed = JSON.parse(raw) as { creditsUsed?: unknown; usageDateUtc?: unknown };
+    if (parsed.usageDateUtc !== usageDateUtc) {
+      storage.setItem(getLocalOpenRouterCreditsKey(userId), JSON.stringify({ creditsUsed: 0, usageDateUtc }));
+      return { creditsUsed: 0, usageDateUtc };
+    }
+    const count =
+      typeof parsed.creditsUsed === 'number' && Number.isFinite(parsed.creditsUsed) && parsed.creditsUsed >= 0
+        ? Math.floor(parsed.creditsUsed)
+        : 0;
+    return { creditsUsed: count, usageDateUtc };
+  } catch {
+    return { creditsUsed: 0, usageDateUtc };
+  }
+}
+
+export function saveOpenRouterCreditsLocally(
+  userId: string | null | undefined,
+  creditsUsed: number,
+  usageDateUtc: string
+): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const safeCount = Number.isFinite(creditsUsed) && creditsUsed >= 0 ? Math.floor(creditsUsed) : 0;
+    storage.setItem(
+      getLocalOpenRouterCreditsKey(userId),
+      JSON.stringify({ creditsUsed: safeCount, usageDateUtc })
+    );
+  } catch {}
+}
+
+export function incrementOpenRouterCreditsLocally(
+  userId?: string | null,
+  delta: number = 1,
+  now: Date = new Date()
+): { creditsUsed: number; usageDateUtc: string } {
+  const current = loadOpenRouterCreditsLocally(userId, now);
+  const safeDelta = Number.isFinite(delta) && delta > 0 ? Math.floor(delta) : 1;
+  const nextCount = current.creditsUsed + safeDelta;
+  saveOpenRouterCreditsLocally(userId, nextCount, current.usageDateUtc);
+  return { creditsUsed: nextCount, usageDateUtc: current.usageDateUtc };
 }
