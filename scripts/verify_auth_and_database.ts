@@ -39,6 +39,8 @@ import {
   clearAllLocalChatAndFileData,
 } from '../src/lib/localChatStorage';
 import { workerClient } from '../src/lib/workerClient';
+// Import parse5 HTML parser for structural script/style and link verification [Commented by: Google AI Studio on 05/12/2026 15:54]
+import { parse as parseHtml, type DefaultTreeAdapterTypes } from 'parse5';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -1137,29 +1139,134 @@ async function runAuthAndDatabaseTests() {
     'connect-src and img-src explicitly allow Supabase, Cloudflare Worker, OpenRouter, Tavily, data: uploads, and every MCP plugin icon host.'
   );
 
+  // Parse HTML structurally via parse5 to extract resource hosts and detect inline scripts/<style> blocks without regex filtering [Commented by: Google AI Studio on 05/12/2026 15:54]
+  function collectHtmlElements(node: DefaultTreeAdapterTypes.Node): DefaultTreeAdapterTypes.Element[] {
+    const elements: DefaultTreeAdapterTypes.Element[] = [];
+    if ('tagName' in node && typeof node.tagName === 'string') {
+      elements.push(node as DefaultTreeAdapterTypes.Element);
+    }
+    if ('childNodes' in node && Array.isArray(node.childNodes)) {
+      for (const child of node.childNodes) {
+        elements.push(...collectHtmlElements(child));
+      }
+    }
+    if ('content' in node && node.content) {
+      elements.push(...collectHtmlElements(node.content));
+    }
+    return elements;
+  }
+
+  function getHtmlAttr(el: DefaultTreeAdapterTypes.Element, attrName: string): string | null {
+    const target = attrName.toLowerCase();
+    const match = el.attrs.find((a) => a.name.toLowerCase() === target);
+    return match ? match.value : null;
+  }
+
+  function getHtmlElementText(el: DefaultTreeAdapterTypes.Element): string {
+    return el.childNodes
+      .filter((n): n is DefaultTreeAdapterTypes.TextNode => n.nodeName === '#text')
+      .map((n) => n.value)
+      .join('');
+  }
+
+  function inspectHtmlCspCompliance(html: string): {
+    hasExecutableInlineScript: boolean;
+    hasInlineStyleBlock: boolean;
+    hasDisallowedExternalCdn: boolean;
+    jsonLdCount: number;
+  } {
+    const doc = parseHtml(html);
+    const elements = collectHtmlElements(doc);
+    let hasExecutableInlineScript = false;
+    let hasInlineStyleBlock = false;
+    let hasDisallowedExternalCdn = false;
+    let jsonLdCount = 0;
+
+    for (const el of elements) {
+      const tag = el.tagName.toLowerCase();
+
+      if (tag === 'style') {
+        hasInlineStyleBlock = true;
+      }
+
+      if (tag === 'script') {
+        const typeVal = (getHtmlAttr(el, 'type') || '').trim().toLowerCase();
+        const hasSrc = getHtmlAttr(el, 'src') !== null;
+        const bodyText = getHtmlElementText(el).trim();
+        let validJsonLd = false;
+        if (typeVal === 'application/ld+json' && !hasSrc && bodyText.length > 0) {
+          try {
+            JSON.parse(bodyText);
+            validJsonLd = true;
+            jsonLdCount += 1;
+          } catch {
+            validJsonLd = false;
+          }
+        }
+        if (!validJsonLd && (!hasSrc || bodyText.length > 0)) {
+          hasExecutableInlineScript = true;
+        }
+      }
+
+      if (tag === 'link' || tag === 'script' || tag === 'img' || tag === 'source' || tag === 'iframe' || tag === 'object' || tag === 'embed') {
+        for (const attrKey of ['href', 'src'] as const) {
+          const rawUrl = getHtmlAttr(el, attrKey);
+          if (!rawUrl) continue;
+          try {
+            const parsed = new URL(rawUrl, 'https://nanobot-chatbot.netlify.app');
+            const host = parsed.hostname.toLowerCase();
+            if (
+              host === 'cdn.jsdelivr.net' ||
+              host.endsWith('.cdn.jsdelivr.net') ||
+              host === 'cdnjs.cloudflare.com' ||
+              host.endsWith('.cdnjs.cloudflare.com')
+            ) {
+              hasDisallowedExternalCdn = true;
+            }
+          } catch {
+            // Non-URL reference is not an allowed external CDN origin
+          }
+        }
+      }
+    }
+
+    return { hasExecutableInlineScript, hasInlineStyleBlock, hasDisallowedExternalCdn, jsonLdCount };
+  }
+
+  const indexInspection = inspectHtmlCspCompliance(indexHtml);
+  const malformedScriptProbe = inspectHtmlCspCompliance(
+    '<!doctype html><html><head><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.css"><script type="application/ld+json">{"@type":"WebApplication"}</script></head><body><script>alert(1)</script foo="bar"><style>body{}</style></body></html>'
+  );
+  const unusualCloseProbe = inspectHtmlCspCompliance(
+    '<!doctype html><html><body><script>const x = 1;</script\t\n><link rel="stylesheet" href="/assets/app.css"></body></html>'
+  );
+
   assert(
-    !indexHtml.includes('cdn.jsdelivr.net') &&
-    !indexHtml.includes('cdnjs.cloudflare.com') &&
+    !indexInspection.hasDisallowedExternalCdn &&
+    !indexInspection.hasExecutableInlineScript &&
+    !indexInspection.hasInlineStyleBlock &&
+    indexInspection.jsonLdCount >= 1 &&
+    malformedScriptProbe.hasExecutableInlineScript &&
+    malformedScriptProbe.hasInlineStyleBlock &&
+    malformedScriptProbe.hasDisallowedExternalCdn &&
+    malformedScriptProbe.jsonLdCount === 1 &&
+    unusualCloseProbe.hasExecutableInlineScript &&
     mainTsx.includes("import 'katex/dist/katex.min.css';") &&
     mainTsx.includes("import 'highlight.js/styles/atom-one-dark.min.css';"),
-    'External CSS CDNs Removed & Bundled Locally',
-    'index.html has zero CDN stylesheet links and src/main.tsx bundles KaTeX and Highlight.js CSS locally.'
+    'External CSS CDNs Removed & Structural HTML Parser Validates Scripts/Styles',
+    'parse5 AST and URL hostname inspection confirm zero CDN links or inline scripts/styles in index.html while catching malformed/unusual closing tags.'
   );
 
   const distIndexPath = path.resolve(process.cwd(), 'dist/index.html');
   if (fs.existsSync(distIndexPath)) {
     const distHtml = fs.readFileSync(distIndexPath, 'utf8');
-    const scriptTags = Array.from(distHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi));
-    const hasExecutableInlineScript = scriptTags.some(([, attrs, body]) => {
-      const isJsonLd = /type\s*=\s*["']application\/ld\+json["']/i.test(attrs);
-      const hasSrc = /\bsrc\s*=/i.test(attrs);
-      return !isJsonLd && (!hasSrc || body.trim().length > 0);
-    });
-    const hasInlineStyleBlock = /<style\b/i.test(distHtml);
+    const distInspection = inspectHtmlCspCompliance(distHtml);
     assert(
-      !hasExecutableInlineScript && !hasInlineStyleBlock,
-      'Production dist/index.html Contains Zero Inline Scripts or <style> Blocks',
-      'Built dist/index.html uses only external module scripts and stylesheets compatible with enforced script-src/style-src-elem self.'
+      !distInspection.hasExecutableInlineScript &&
+      !distInspection.hasInlineStyleBlock &&
+      !distInspection.hasDisallowedExternalCdn,
+      'Production dist/index.html Contains Zero Inline Scripts, <style> Blocks, or CDN Links',
+      'Built dist/index.html uses only external module scripts and local stylesheets compatible with enforced script-src/style-src-elem self.'
     );
   }
 
@@ -1709,6 +1816,24 @@ async function runAuthAndDatabaseTests() {
   ];
   const cleanSnapshot = buildShareSnapshotMessages(rawMessagesForShare);
   const serializedSnapshot = JSON.stringify(cleanSnapshot);
+  const snapshotSourcesValid =
+    Array.isArray(cleanSnapshot[1]?.sources) &&
+    cleanSnapshot[1].sources.length === 1 &&
+    (() => {
+      try {
+        const parsed = new URL(cleanSnapshot[1].sources![0].url);
+        return (
+          parsed.protocol === 'https:' &&
+          parsed.hostname === 'example.com' &&
+          parsed.pathname === '/doc' &&
+          parsed.username === '' &&
+          parsed.password === '' &&
+          parsed.href === 'https://example.com/doc'
+        );
+      } catch {
+        return false;
+      }
+    })();
   assert(
     cleanSnapshot.length === 2 &&
     cleanSnapshot[0].role === 'user' &&
@@ -1720,11 +1845,9 @@ async function runAuthAndDatabaseTests() {
     !serializedSnapshot.includes('reasoning') &&
     !serializedSnapshot.includes('secret-route') &&
     !serializedSnapshot.includes('internalUserFlag') &&
-    !serializedSnapshot.includes('javascript:alert') &&
+    snapshotSourcesValid &&
     cleanSnapshot[0].displayAttachments?.[0]?.name === 'chart.png' &&
-    cleanSnapshot[1].role === 'ai' &&
-    cleanSnapshot[1].sources?.length === 1 &&
-    cleanSnapshot[1].sources?.[0]?.url === 'https://example.com/doc',
+    cleanSnapshot[1].role === 'ai',
     'Stage 4E Snapshot Exclusion of Internal Reasoning, Metadata & Unsafe URLs',
     'buildShareSnapshotMessages preserves conversation content, safe sources, and {type, name} attachments while excluding internal reasoning, metadata, fileIds, and raw bytes.'
   );

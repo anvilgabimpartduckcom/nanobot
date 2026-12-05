@@ -17,8 +17,61 @@ import workerIndex, {
   WORKER_BODY_LIMITS,
   RateLimitBinding,
 } from '../worker/src/index';
+// Import parse5 for structural OAuth callback HTML inspection [Commented by: Google AI Studio on 05/12/2026 15:54]
+import { parse as parseHtml, type DefaultTreeAdapterTypes } from 'parse5';
 
 // Strict URL matching helpers replacing substring checks in mock fetch routers [Commented by: Google AI Studio on 30/11/2026 17:18]
+function tryParseUrl(urlStr: unknown): URL | null {
+  if (typeof urlStr !== 'string' || !urlStr) return null;
+  try {
+    return new URL(urlStr);
+  } catch {
+    return null;
+  }
+}
+
+function collectScriptTextsFromHtml(html: string): string[] {
+  const doc = parseHtml(html);
+  const scripts: string[] = [];
+  const walk = (node: DefaultTreeAdapterTypes.Node) => {
+    if ('tagName' in node && typeof node.tagName === 'string' && node.tagName.toLowerCase() === 'script') {
+      const el = node as DefaultTreeAdapterTypes.Element;
+      const body = el.childNodes
+        .filter((n): n is DefaultTreeAdapterTypes.TextNode => n.nodeName === '#text')
+        .map((n) => n.value)
+        .join('');
+      scripts.push(body);
+    }
+    if ('childNodes' in node && Array.isArray(node.childNodes)) {
+      for (const child of node.childNodes) walk(child);
+    }
+  };
+  walk(doc);
+  return scripts;
+}
+
+function inspectOAuthCallbackHtml(html: string): {
+  hasPostMessageCall: boolean;
+  targetOriginLiteral: string | null;
+  parsedTargetOrigin: URL | null;
+} {
+  const scriptBodies = collectScriptTextsFromHtml(html);
+  const combined = scriptBodies.join('\n');
+  const hasPostMessageCall = /\bpostMessage\s*\(/.test(combined);
+  const assignMatch = combined.match(/\bvar\s+targetOrigin\s*=\s*(null|"(?:[^"\\]|\\.)*")\s*;/);
+  const targetOriginLiteral = assignMatch ? assignMatch[1] : null;
+  let parsedTargetOrigin: URL | null = null;
+  if (targetOriginLiteral && targetOriginLiteral !== 'null') {
+    try {
+      const decoded = JSON.parse(targetOriginLiteral);
+      parsedTargetOrigin = tryParseUrl(decoded);
+    } catch {
+      parsedTargetOrigin = null;
+    }
+  }
+  return { hasPostMessageCall, targetOriginLiteral, parsedTargetOrigin };
+}
+
 function matchesHttpsEndpoint(urlStr: string, expectedHost: string, expectedPathname: string): boolean {
   try {
     const parsed = new URL(urlStr);
@@ -444,10 +497,20 @@ interface TestResult {
 
 const testResults: TestResult[] = [];
 
+// Ensure diagnostic log helper never emits credentials, OAuth tokens/state, or raw JSON payloads [Commented by: Google AI Studio on 05/12/2026 15:54]
+function sanitizeDiagnosticDetails(rawDetails: string): string {
+  return String(rawDetails)
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/gi, 'https://[REDACTED]@')
+    .replace(/enc:[^\s,;]+/gi, '[REDACTED_CIPHERTEXT]')
+    .slice(0, 500);
+}
+
 function record(category: string, name: string, status: TestResult['status'], details: string) {
-  testResults.push({ category, name, status, details });
+  const safeDetails = sanitizeDiagnosticDetails(details);
+  testResults.push({ category, name, status, details: safeDetails });
   const icon = status === 'PASS' ? '✅' : status === 'MOCK TEST ONLY' ? '🔷' : status === 'CONFIGURATION REQUIRED' ? '⚙️' : '❌';
-  console.log(`${icon} [${category}] ${name}: ${status} - ${details}`);
+  console.log(`${icon} [${category}] ${name}: ${status} - ${safeDetails}`);
 }
 
 async function runTestSuite() {
@@ -705,7 +768,7 @@ async function runTestSuite() {
     if (connectRes.status === 200 && connectData.success && connectData.tools?.length > 0) {
       record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'PASS', 'Saved encrypted credentials to D1 with valid AES-GCM IV and ciphertext.');
     } else {
-      record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'FAILED', `Status ${connectRes.status}: ${JSON.stringify(connectData)}`);
+      record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'FAILED', `status=${connectRes.status}, success=${Boolean(connectData?.success)}, tools=${Array.isArray(connectData?.tools) ? connectData.tools.length : 0}`);
     }
 
     // Verify ciphertext in database is not plaintext
@@ -865,7 +928,7 @@ async function runTestSuite() {
     if (customOverrideData.endpointUrl === 'https://mcp.cloudflare.com/mcp') {
       record('Worker API', 'Developer Endpoint Override Prevention', 'PASS', 'Worker ignored caller-supplied endpoint and enforced canonical trusted provider URL.');
     } else {
-      record('Worker API', 'Developer Endpoint Override Prevention', 'FAILED', `Stored non-canonical endpoint: ${customOverrideData.endpointUrl}`);
+      record('Worker API', 'Developer Endpoint Override Prevention', 'FAILED', `status=${customOverrideRes.status}, matchedCanonical=${customOverrideData.endpointUrl === 'https://mcp.cloudflare.com/mcp'}`);
     }
 
     // 2.5 User Ownership & Isolation Verification
@@ -916,7 +979,7 @@ async function runTestSuite() {
     if (testActionRes.status === 200 && testActionData.status === 'Connection successful' && testActionData.toolsCount > 0) {
       record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'PASS', `Verified connection successfully: ${testActionData.toolsCount} live tools discovered.`);
     } else {
-      record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'FAILED', `Status ${testActionRes.status}: ${JSON.stringify(testActionData)}`);
+      record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'FAILED', `status=${testActionRes.status}, toolsCount=${Number(testActionData?.toolsCount || 0)}`);
     }
 
     // Disconnect Endpoint (/api/mcp/disconnect)
@@ -1041,7 +1104,7 @@ async function runTestSuite() {
     if (assembledToolCalls[0]?.function?.arguments === '{"owner":"nanobot","repo":"core"}') {
       record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'PASS', 'Chunked JSON arguments accurately assembled across stream chunks.');
     } else {
-      record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'FAILED', `Assembly produced: ${assembledToolCalls[0]?.function?.arguments}`);
+      record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'FAILED', `assembledLen=${String(assembledToolCalls[0]?.function?.arguments || '').length}`);
     }
 
     // 5.3 Recursion Safeguard (depth > 5)
@@ -1067,19 +1130,38 @@ async function runTestSuite() {
     // =========================================================================
     console.log('\n--- Section 6: MCP 2026-07-28 OAuth 2.1 + PKCE & Backend Token Management Tests ---');
 
-    // 6.1 Public CIMD Client ID Metadata Document endpoint
+    // 6.1 Public CIMD Client ID Metadata Document endpoint (strict URL parsing instead of array/substring includes) [Commented by: Google AI Studio on 05/12/2026 15:54]
     const cimdReq = new Request('https://nanobot.worker/oauth/client-metadata.json', { method: 'GET' });
     const cimdRes = await worker.fetch(cimdReq, env);
     const cimdData = (await cimdRes.json()) as any;
-    if (
-      cimdRes.status === 200 &&
-      cimdData.client_id === 'https://nanobot.worker/oauth/client-metadata.json' &&
-      Array.isArray(cimdData.redirect_uris) &&
-      cimdData.redirect_uris.includes('https://nanobot.worker/api/mcp/oauth/callback')
-    ) {
+    const cimdClientUrl = tryParseUrl(cimdData?.client_id);
+    const cimdClientValid = Boolean(
+      cimdClientUrl &&
+      cimdClientUrl.protocol === 'https:' &&
+      cimdClientUrl.hostname === 'nanobot.worker' &&
+      cimdClientUrl.pathname === '/oauth/client-metadata.json' &&
+      cimdClientUrl.username === '' &&
+      cimdClientUrl.password === '' &&
+      cimdClientUrl.href === 'https://nanobot.worker/oauth/client-metadata.json'
+    );
+    const cimdRedirectValid =
+      Array.isArray(cimdData?.redirect_uris) &&
+      cimdData.redirect_uris.some((uri: unknown) => {
+        const parsed = tryParseUrl(uri);
+        return Boolean(
+          parsed &&
+          parsed.protocol === 'https:' &&
+          parsed.hostname === 'nanobot.worker' &&
+          parsed.pathname === '/api/mcp/oauth/callback' &&
+          parsed.username === '' &&
+          parsed.password === '' &&
+          parsed.href === 'https://nanobot.worker/api/mcp/oauth/callback'
+        );
+      });
+    if (cimdRes.status === 200 && cimdClientValid && cimdRedirectValid) {
       record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'PASS', 'Advertises valid CIMD client_id URL and backend callback redirect_uri.');
     } else {
-      record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'FAILED', `Unexpected response: ${JSON.stringify(cimdData)}`);
+      record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'FAILED', `status=${cimdRes.status}, clientValid=${cimdClientValid}, redirectValid=${cimdRedirectValid}`);
     }
 
     // 6.2 POST /api/mcp/oauth/start (RFC 9728 -> RFC 8414 -> CIMD + PKCE S256)
@@ -1097,18 +1179,22 @@ async function runTestSuite() {
     const startOAuthRes = await worker.fetch(startOAuthReq, env);
     const startOAuthData = (await startOAuthRes.json()) as any;
     const authUrlObj = startOAuthData.authorizationUrl ? new URL(startOAuthData.authorizationUrl) : null;
+    const startChallengeOk = authUrlObj?.searchParams.get('code_challenge_method') === 'S256';
+    const startClientOk = authUrlObj?.searchParams.get('client_id') === 'https://nanobot.worker/oauth/client-metadata.json';
+    const startResourceOk = authUrlObj?.searchParams.get('resource') === 'https://mcp.tavily.com/mcp/';
+    const startHasState = Boolean(startOAuthData?.state);
     if (
       startOAuthRes.status === 200 &&
       startOAuthData.success &&
       authUrlObj &&
-      authUrlObj.searchParams.get('code_challenge_method') === 'S256' &&
-      authUrlObj.searchParams.get('client_id') === 'https://nanobot.worker/oauth/client-metadata.json' &&
-      authUrlObj.searchParams.get('resource') === 'https://mcp.tavily.com/mcp/' &&
-      startOAuthData.state
+      startChallengeOk &&
+      startClientOk &&
+      startResourceOk &&
+      startHasState
     ) {
       record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'PASS', 'Discovered RFC 9728 + RFC 8414 + CIMD and generated PKCE S256 authorization URL.');
     } else {
-      record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'FAILED', `Unexpected response: ${JSON.stringify(startOAuthData)}`);
+      record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'FAILED', `status=${startOAuthRes.status}, success=${Boolean(startOAuthData?.success)}, challengeOk=${startChallengeOk}, clientOk=${startClientOk}, resourceOk=${startResourceOk}, hasState=${startHasState}`);
     }
 
     // 6.3 GET /api/mcp/oauth/callback (Backend PKCE code exchange + encrypted D1 persistence + replay protection)
@@ -1189,15 +1275,38 @@ async function runTestSuite() {
     const allowedCorsStartJson = (await allowedCorsStartRes.json()) as any;
     const allowedCorsRow = mockDb.oauthStates.find((s) => s.state === allowedCorsStartJson.state);
 
+    // Parse stored return origins via URL API and inspect callback HTML script AST via parse5 [Commented by: Google AI Studio on 05/12/2026 15:54]
+    const deceptiveStoredUrl = tryParseUrl(storedOAuthRow?.return_origin);
+    const deceptiveStoredSafe = Boolean(
+      deceptiveStoredUrl &&
+      deceptiveStoredUrl.protocol === 'https:' &&
+      deceptiveStoredUrl.hostname === 'nanobot.worker' &&
+      deceptiveStoredUrl.origin === 'https://nanobot.worker'
+    );
+    const allowedStoredUrl = tryParseUrl(allowedCorsRow?.return_origin);
+    const allowedStoredMatched = Boolean(
+      allowedStoredUrl &&
+      allowedStoredUrl.protocol === 'https:' &&
+      allowedStoredUrl.hostname === 'nanobot.app' &&
+      allowedStoredUrl.origin === 'https://nanobot.app'
+    );
+    const deceptiveCbAst = inspectOAuthCallbackHtml(deceptiveCbHtml);
+    const invalidCbAst = inspectOAuthCallbackHtml(invalidStateCbHtml);
+    const deceptiveCallbackTargetSafe = Boolean(
+      deceptiveCbAst.hasPostMessageCall &&
+      deceptiveCbAst.parsedTargetOrigin &&
+      deceptiveCbAst.parsedTargetOrigin.protocol === 'https:' &&
+      deceptiveCbAst.parsedTargetOrigin.hostname === 'nanobot.worker' &&
+      deceptiveCbAst.parsedTargetOrigin.origin === 'https://nanobot.worker'
+    );
+    const invalidCallbackNullTarget = invalidCbAst.targetOriginLiteral === 'null' && invalidCbAst.parsedTargetOrigin === null;
+
     if (
       deceptiveOAuthStartRes.status === 200 &&
-      storedOAuthRow?.return_origin === 'https://nanobot.worker' &&
-      !deceptiveCbHtml.includes('localhost.attacker.com') &&
-      deceptiveCbHtml.includes('postMessage(') &&
-      deceptiveCbHtml.includes('"https://nanobot.worker"') &&
-      !invalidStateCbHtml.includes('"*")') &&
-      invalidStateCbHtml.includes('var targetOrigin = null;') &&
-      allowedCorsRow?.return_origin === 'https://nanobot.app'
+      deceptiveStoredSafe &&
+      deceptiveCallbackTargetSafe &&
+      invalidCallbackNullTarget &&
+      allowedStoredMatched
     ) {
       record(
         'CodeQL Security Regression',
@@ -1210,7 +1319,7 @@ async function runTestSuite() {
         'CodeQL Security Regression',
         'OAuth Start & Callback Enforces Return-Origin Allowlist Without Wildcard',
         'FAILED',
-        `stored=${storedOAuthRow?.return_origin}, allowed=${allowedCorsRow?.return_origin}, status=${deceptiveCbRes.status}`
+        `status=${deceptiveCbRes.status}, deceptiveStoredSafe=${deceptiveStoredSafe}, cbTargetSafe=${deceptiveCallbackTargetSafe}, invalidNullTarget=${invalidCallbackNullTarget}, allowedMatched=${allowedStoredMatched}`
       );
     }
 
@@ -1237,7 +1346,7 @@ async function runTestSuite() {
     ) {
       record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'PASS', 'Executed remote MCP JSON-RPC tools/call using backend-encrypted OAuth access token.');
     } else {
-      record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'FAILED', `Response: ${JSON.stringify(tavilyCallData)}`);
+      record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'FAILED', `status=${tavilyCallRes.status}, success=${Boolean(tavilyCallData?.success)}`);
     }
 
     // 6.6 Automatic Backend OAuth 2.1 Refresh Token Rotation
@@ -1280,7 +1389,7 @@ async function runTestSuite() {
     ) {
       record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'PASS', 'Proactively refreshed near-expiry OAuth access token on backend and re-encrypted rotated credentials in D1.');
     } else {
-      record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'FAILED', `Call=${JSON.stringify(refreshedCallData)}, rotated=${cipherBeforeRefresh !== cipherAfterRefresh}`);
+      record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'FAILED', `success=${Boolean(refreshedCallData?.success)}, rotated=${cipherBeforeRefresh !== cipherAfterRefresh}`);
     }
 
     // -------------------------------------------------------------------------
@@ -1326,19 +1435,36 @@ async function runTestSuite() {
     const approx30dMs = 30 * 24 * 60 * 60 * 1000;
     const valid30DayDelta = Math.abs(aliceExpiresMs - Date.now() - approx30dMs) < 60_000;
     const storedCreatedRow = mockDb.sharedChats.find((s) => s.id === aliceShareId);
-    const storedCreatedJson = storedCreatedRow?.messages_json || '';
+    const storedCreatedMsgs: any[] = storedCreatedRow?.messages_json ? JSON.parse(storedCreatedRow.messages_json) : [];
+    const createdMsg0 = storedCreatedMsgs[0];
+    const createdMsg1 = storedCreatedMsgs[1];
+    const createdSources: any[] = Array.isArray(createdMsg1?.sources) ? createdMsg1.sources : [];
+    const createdSourceUrl = createdSources.length === 1 ? tryParseUrl(createdSources[0]?.url) : null;
+    const createdSourceValid = Boolean(
+      createdSourceUrl &&
+      createdSourceUrl.protocol === 'https:' &&
+      createdSourceUrl.hostname === 'developers.cloudflare.com' &&
+      createdSourceUrl.pathname === '/d1/' &&
+      createdSourceUrl.username === '' &&
+      createdSourceUrl.password === '' &&
+      createdSourceUrl.href === 'https://developers.cloudflare.com/d1/'
+    );
+    const createdSensitiveStripped = Boolean(
+      storedCreatedMsgs.length === 2 &&
+      !('reasoning' in (createdMsg1 || {})) &&
+      !('metadata' in (createdMsg0 || {})) &&
+      !('metadata' in (createdMsg1 || {})) &&
+      !('fileId' in (createdMsg0?.displayAttachments?.[0] || {})) &&
+      createdMsg0?.displayAttachments?.[0]?.name === 'notes.txt'
+    );
 
     if (
       createShareRes.status === 201 &&
       createShareData.success &&
       aliceShareId &&
       valid30DayDelta &&
-      !storedCreatedJson.includes('INTERNAL_THOUGHT_DO_NOT_LEAK') &&
-      !storedCreatedJson.includes('secret-file-id-1') &&
-      !storedCreatedJson.includes('internalUserFlag') &&
-      !storedCreatedJson.includes('javascript:alert') &&
-      storedCreatedJson.includes('https://developers.cloudflare.com/d1/') &&
-      storedCreatedJson.includes('notes.txt')
+      createdSensitiveStripped &&
+      createdSourceValid
     ) {
       record(
         'Shared Chat',
@@ -1351,7 +1477,7 @@ async function runTestSuite() {
         'Shared Chat',
         'Share Creation, 30-Day Retention & Snapshot Sanitization',
         'FAILED',
-        `status=${createShareRes.status}, stored=${storedCreatedJson}`
+        `status=${createShareRes.status}, hasShareId=${Boolean(aliceShareId)}, validExpiry=${valid30DayDelta}, stripped=${createdSensitiveStripped}, sourceValid=${createdSourceValid}`
       );
     }
 
@@ -1387,7 +1513,7 @@ async function runTestSuite() {
     ) {
       record('Shared Chat', 'Same-Owner Update Under Identical URL', 'PASS', `Alice updated her own share ${aliceShareId} cleanly.`);
     } else {
-      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'FAILED', `Response=${updateShareRes.status} ${JSON.stringify(updateShareData)}`);
+      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'FAILED', `status=${updateShareRes.status}, success=${Boolean(updateShareData?.success)}, updated=${Boolean(updateShareData?.updated)}`);
     }
 
     // 7.3 Cross-user overwrite rejection (Bob attempts to overwrite Alice's shareId or refresh expiry)
@@ -1433,7 +1559,7 @@ async function runTestSuite() {
     ) {
       record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'PASS', 'Rejected Bob overwrite attempt (403) without modifying title, messages, or expires_at.');
     } else {
-      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'FAILED', `Bob=${bobOverwriteRes.status}, Race=${bobRaceOverwriteRes.status}, title=${aliceRowAfterBob?.title}`);
+      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'FAILED', `Bob=${bobOverwriteRes.status}, Race=${bobRaceOverwriteRes.status}, titlePreserved=${aliceRowAfterBob?.title === 'Alice Research Chat (Updated)'}`);
     }
 
     // 7.4 Empty payloads and invalid shareId rejection
@@ -1481,7 +1607,11 @@ async function runTestSuite() {
     const publicGetData = (await publicGetRes.json()) as any;
     const legacyGetRes = await worker.fetch(new Request('https://nanobot.worker/api/public/shares/legacy-reasoning-share', { method: 'GET' }), env);
     const legacyGetData = (await legacyGetRes.json()) as any;
-    const legacyGetJson = JSON.stringify(legacyGetData);
+    const legacyMsgs: any[] = Array.isArray(legacyGetData?.share?.messages) ? legacyGetData.share.messages : [];
+    const legacySanitized =
+      legacyMsgs.length === 2 &&
+      !('reasoning' in (legacyMsgs[1] || {})) &&
+      !('metadata' in (legacyMsgs[1] || {}));
     const robotsHdr = publicGetRes.headers.get('X-Robots-Tag') || '';
 
     if (
@@ -1491,12 +1621,11 @@ async function runTestSuite() {
       publicGetData.share?.messages?.length === 2 &&
       robotsHdr.includes('noindex') &&
       legacyGetRes.status === 200 &&
-      !legacyGetJson.includes('LEGACY_SECRET_REASONING') &&
-      !legacyGetJson.includes('trace')
+      legacySanitized
     ) {
       record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'PASS', 'Signed-out GET returns sanitized snapshot with X-Robots-Tag: noindex.');
     } else {
-      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'FAILED', `status=${publicGetRes.status}, legacy=${legacyGetJson}`);
+      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'FAILED', `status=${publicGetRes.status}, legacyStatus=${legacyGetRes.status}, legacySanitized=${legacySanitized}`);
     }
 
     // 7.6 Strict expiration enforcement, DB error fail-closed, invalid dates, malformed ID/JSON & valid share isolation
@@ -2498,7 +2627,7 @@ async function runTestSuite() {
         'Admin User Management',
         'Complete Account Deletion & Associated Data Cleanup',
         'FAILED',
-        `status=${successDelRes.status}, json=${JSON.stringify(successDelJson)}`
+        `status=${successDelRes.status}, success=${Boolean(successDelJson?.success)}, d1=${Boolean(successDelJson?.stages?.d1_purged)}, supa=${Boolean(successDelJson?.stages?.supabase_data_purged)}, auth=${Boolean(successDelJson?.stages?.auth_identity_deleted)}`
       );
     }
 
@@ -2560,7 +2689,7 @@ async function runTestSuite() {
         'Admin User Management',
         'Post-Auth Stage 4 Profile Failure & Idempotent Retry',
         'FAILED',
-        `fail=${stage4FailRes.status}(${JSON.stringify(stage4FailJson.stages)}), retry=${stage4RetryRes.status}, repeat=${repeatAfterFullDeleteRes.status}`
+        `fail=${stage4FailRes.status}, authDel=${Boolean(stage4FailJson?.stages?.auth_identity_deleted)}, retry=${stage4RetryRes.status}, repeat=${repeatAfterFullDeleteRes.status}`
       );
     }
 
@@ -2977,7 +3106,7 @@ async function runTestSuite() {
           'CodeQL Security Regression',
           'Redirect Security, Static OAuth Validation & REST Proxy Path Safety',
           'FAILED',
-          `redirect=${validSameOriginRedirect.status}, staticAuth=${staticPlan.authorizationEndpoint}, ghErr=${badGhOwner.isError}/${badGhPath.isError}/${badGhState.isError}, cfErr=${badCfTraversal.isError}/${badCfEncoded.isError}/${badCfScheme.isError}/${badCfMethod.isError}`
+          `redirect=${validSameOriginRedirect.status}, staticAvail=${Boolean(staticPlan.available)}, ghErr=${badGhOwner.isError}/${badGhPath.isError}/${badGhState.isError}, cfErr=${badCfTraversal.isError}/${badCfEncoded.isError}/${badCfScheme.isError}/${badCfMethod.isError}`
         );
       }
     } finally {
@@ -3008,25 +3137,31 @@ async function runTestSuite() {
     );
     const shareCredData = (await shareCredRes.json()) as any;
     const storedCredShare = mockDb.sharedChats.find((s) => s.id === shareCredData.shareId);
-    const storedMsgs = storedCredShare ? JSON.parse(storedCredShare.messages_json) : [];
-    const storedUrls = (storedMsgs[0]?.sources || []).map((s: any) => s.url);
-    if (
-      shareCredRes.ok &&
-      !storedUrls.some((u: string) => u.includes('secret')) &&
-      storedUrls.includes('https://docs.example.com/guide')
-    ) {
+    const storedMsgs: any[] = storedCredShare ? JSON.parse(storedCredShare.messages_json) : [];
+    const storedSources: any[] = Array.isArray(storedMsgs[0]?.sources) ? storedMsgs[0].sources : [];
+    const parsedCredSourceUrl = storedSources.length === 1 ? tryParseUrl(storedSources[0]?.url) : null;
+    const onlySafeExpectedSourceStored = Boolean(
+      parsedCredSourceUrl &&
+      parsedCredSourceUrl.protocol === 'https:' &&
+      parsedCredSourceUrl.hostname === 'docs.example.com' &&
+      parsedCredSourceUrl.pathname === '/guide' &&
+      parsedCredSourceUrl.username === '' &&
+      parsedCredSourceUrl.password === '' &&
+      parsedCredSourceUrl.href === 'https://docs.example.com/guide'
+    );
+    if (shareCredRes.ok && onlySafeExpectedSourceStored) {
       record(
         'CodeQL Security Regression',
         'Shared-Chat Source URLs Strip Embedded Credentials',
         'PASS',
-        'Filtered https://user:secret@... source URLs during POST /api/shares while preserving safe HTTPS sources.'
+        'Filtered credential-bearing source URLs during POST /api/shares while preserving safe HTTPS sources.'
       );
     } else {
       record(
         'CodeQL Security Regression',
         'Shared-Chat Source URLs Strip Embedded Credentials',
         'FAILED',
-        `status=${shareCredRes.status}, storedUrls=${JSON.stringify(storedUrls)}`
+        `status=${shareCredRes.status}, sourceCount=${storedSources.length}, safeSourceOnly=${onlySafeExpectedSourceStored}`
       );
     }
 
@@ -3280,7 +3415,7 @@ async function runTestSuite() {
         'Phase 2 Worker Security',
         'Mocked Cloudflare RateLimitBinding & Anti-Spoof Identity Keying',
         'FAILED',
-        `publicStatus=${publicBinding429Res.status}, shareStatus=${shareWrite429Res.status}, pubKeys=${JSON.stringify(seenPublicKeys)}, shareKeys=${JSON.stringify(seenShareWriteKeys)}`
+        `publicStatus=${publicBinding429Res.status}, shareStatus=${shareWrite429Res.status}, publicCount=${seenPublicKeys.length}, shareCount=${seenShareWriteKeys.length}`
       );
     }
 
@@ -3582,6 +3717,6 @@ async function runTestSuite() {
 }
 
 runTestSuite().catch((err) => {
-  console.error('Test execution crashed:', err);
+  console.error('Test execution crashed:', err instanceof Error ? err.name : 'VerificationError');
   process.exit(1);
 });
