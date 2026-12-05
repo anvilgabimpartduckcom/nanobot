@@ -1,7 +1,7 @@
 // nanobot Comprehensive Supabase Auth, Database, Storage, and RLS Verification Suite [Commented by: Google AI Studio on 01/11/2026 04:18 PM]
 
 import { formatAuthEmail, formatLegacyAuthEmail, isLegacyAuthEmail, validateUsername, deleteUserAccountFromSupabase, restoreActiveSession } from '../src/lib/supabase';
-import { NANOBOT_BACKUP_FILENAME, buildChatBackupPayload, serializeChatBackupJson } from '../src/lib/jsonExport';
+import { NANOBOT_BACKUP_FILENAME, buildChatBackupPayload, serializeChatBackupJson, exportChatAsJson } from '../src/lib/jsonExport';
 import { generateSalt, deriveKeyFromPassword, encryptText, decryptText, decryptData, generateShareKey, encryptShareSnapshot, decryptShareSnapshot } from '../src/lib/crypto';
 import { safeUrl } from '../src/lib/markdown';
 // Import pure shared chat utilities for Stage 4D verification [Commented by: Google AI Studio on 30/11/2026 17:30]
@@ -754,15 +754,47 @@ async function runAuthAndDatabaseTests() {
     `NANOBOT_BACKUP_FILENAME is strictly ${NANOBOT_BACKUP_FILENAME}`
   );
 
+  // Regression check: obsolete pdfExport/jspdf removed from src/ and package manifests while JSON export remains active [Commented by: Google AI Studio on 05/12/2026 16:21]
   const legacyPdfExportPath = path.resolve(process.cwd(), 'src/lib/pdfExport.ts');
+  const rootPkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  const rootLockJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package-lock.json'), 'utf8')) as {
+    packages?: Record<string, unknown>;
+  };
+  const srcFiles: string[] = [];
+  const walkSrc = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkSrc(fullPath);
+      } else if (entry.isFile() && /\.(ts|tsx|js|jsx)$/.test(entry.name)) {
+        srcFiles.push(fullPath);
+      }
+    }
+  };
+  walkSrc(path.resolve(process.cwd(), 'src'));
+  const obsoletePdfRefsInSrc = srcFiles.filter((filePath) => {
+    const content = fs.readFileSync(filePath, 'utf8');
+    return /\bjspdf\b/i.test(content) || /\bpdfExport\b/.test(content) || /\bexportNoodleAsPdf\b/.test(content);
+  });
+  const noJspdfInManifest =
+    !rootPkgJson.dependencies?.jspdf &&
+    !rootPkgJson.devDependencies?.jspdf &&
+    !Object.keys(rootLockJson.packages || {}).some((pkgKey) => pkgKey.includes('node_modules/jspdf'));
+
   assert(
     !fs.existsSync(legacyPdfExportPath) &&
-    !appContent.includes('Export as PDF') &&
-    appContent.includes('exportChatAsJson') &&
-    appContent.includes('Export as JSON') &&
-    appContent.includes('exportStatusNotice'),
-    'PDF & TXT Export Replaced With Validated JSON Export UI',
-    'src/lib/pdfExport.ts removed and App.tsx exposes client-side Export as JSON with empty-chat validation and error notification banner.'
+      noJspdfInManifest &&
+      obsoletePdfRefsInSrc.length === 0 &&
+      typeof exportChatAsJson === 'function' &&
+      !appContent.includes('Export as PDF') &&
+      appContent.includes('exportChatAsJson') &&
+      appContent.includes('Export as JSON') &&
+      appContent.includes('exportStatusNotice'),
+    'PDF & TXT Export Replaced With Validated JSON Export UI (Zero jspdf/pdfExport References)',
+    'src/lib/pdfExport.ts and jspdf are completely absent from source and package manifests; App.tsx uses validated exportChatAsJson.'
   );
 
   const sampleUnicodeContent =
@@ -2688,6 +2720,120 @@ async function runAuthAndDatabaseTests() {
       cleanClientLoggingStatic,
     'Client Crypto, App & Library Logs Emit Safe Classifications Without Secrets or Raw Messages',
     'Client modules log only exception classes / error codes without raw error objects or .message values, and redundant bun.lock is absent.'
+  );
+
+  // 25.3 Fail-closed MCP backend test diagnostic logger verification via structural call parsing [Commented by: Google AI Studio on 05/12/2026 16:21]
+  const mcpVerifyPath = path.resolve(process.cwd(), 'scripts/verify_mcp_backend.ts');
+  const mcpVerifySource = fs.readFileSync(mcpVerifyPath, 'utf8');
+  const countTopLevelArgs = (src: string, openParenIdx: number): number => {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let inTemplate = false;
+    let templateExprDepth = 0;
+    let inLineComment = false;
+    let inBlockComment = false;
+    let argCount = 0;
+    let sawTokenInArg = false;
+
+    for (let i = openParenIdx; i < src.length; i++) {
+      const ch = src[i];
+      const next = src[i + 1] || '';
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (inSingle) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inTemplate) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === '$' && next === '{') {
+          templateExprDepth++;
+          i++;
+          continue;
+        }
+        if (templateExprDepth === 0 && ch === '`') {
+          inTemplate = false;
+          continue;
+        }
+        if (templateExprDepth > 0 && ch === '}') {
+          templateExprDepth--;
+        }
+        continue;
+      }
+
+      if (ch === '/' && next === '/') { inLineComment = true; i++; continue; }
+      if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+      if (ch === "'") { inSingle = true; if (depth === 1) sawTokenInArg = true; continue; }
+      if (ch === '"') { inDouble = true; if (depth === 1) sawTokenInArg = true; continue; }
+      if (ch === '`') { inTemplate = true; if (depth === 1) sawTokenInArg = true; continue; }
+
+      if (ch === '(') {
+        depth++;
+        if (depth > 1) sawTokenInArg = true;
+        continue;
+      }
+      if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          return sawTokenInArg ? argCount + 1 : argCount;
+        }
+        continue;
+      }
+      if (depth === 1 && ch === ',') {
+        argCount++;
+        sawTokenInArg = false;
+        continue;
+      }
+      if (depth === 1 && !/\s/.test(ch)) {
+        sawTokenInArg = true;
+      }
+    }
+    return -1;
+  };
+
+  const recordOutcomeMatch = mcpVerifySource.match(/function\s+recordOutcome\s*\(/);
+  const recordOutcomeParamCount = recordOutcomeMatch?.index !== undefined
+    ? countTopLevelArgs(mcpVerifySource, recordOutcomeMatch.index + recordOutcomeMatch[0].length - 1)
+    : -1;
+
+  let totalRecordCalls = 0;
+  let invalidRecordCallCount = 0;
+  for (const m of mcpVerifySource.matchAll(/\brecord\s*\(/g)) {
+    const idx = m.index ?? -1;
+    if (idx < 0) continue;
+    const prev = idx > 0 ? mcpVerifySource[idx - 1] : '';
+    if (prev === '.') continue;
+    totalRecordCalls++;
+    const argsCount = countTopLevelArgs(mcpVerifySource, idx + m[0].length - 1);
+    if (argsCount !== 3) {
+      invalidRecordCallCount++;
+    }
+  }
+
+  assert(
+    !mcpVerifySource.includes('sanitizeDiagnosticDetails') &&
+      mcpVerifySource.includes("const FIXED_DIAGNOSTIC_DETAILS = 'Diagnostic details suppressed.' as const;") &&
+      recordOutcomeParamCount === 3 &&
+      totalRecordCalls >= 60 &&
+      invalidRecordCallCount === 0,
+    'MCP Test Diagnostic Logger Enforces Fail-Closed 3-Arg Signature Without Arbitrary Details',
+    `Verified ${totalRecordCalls} record() calls strictly pass 3 allowlisted args, recordOutcome takes 3 params, and sanitizeDiagnosticDetails is removed.`
   );
 
   // =========================================================================

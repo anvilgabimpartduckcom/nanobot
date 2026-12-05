@@ -85,5 +85,5 @@ nanobot/                                      # Privacy-first, source-available 
 ```
 
 ## 📢 Latest Updates
-<!-- Updated Latest Updates for CI lockfile synchronization, jspdf cleanup, and CodeQL test-suite remediation [Commented by: Google AI Studio on 05/12/2026 15:55] -->
-- **GitHub Workflow Repair & CodeQL Remediation**: Removed the unused `jspdf` dependency, added `parse5` as a development dependency, and synchronized both root `package-lock.json` and `worker/package-lock.json` so `npm ci` runs consistently across frontend and Worker workflows; replaced regex-based HTML tag scanning with `parse5` AST parsing, converted CDN/CIMD/OAuth/shared-chat URL checks to standard `URL` API protocol/hostname/credential inspection, and eliminated raw OAuth/state/share JSON dumps from diagnostic test logs.
+<!-- Updated Latest Updates for fail-closed MCP diagnostic logging and JSON/PDF export regression verification [Commented by: Google AI Studio on 05/12/2026 16:21] -->
+- **CI TypeScript Cleanup & Fail-Closed Diagnostic Logging**: Verified removal of the unused `src/lib/pdfExport.ts` module and `jspdf` dependency in favor of validated JSON export (`src/lib/jsonExport.ts`), refactored the diagnostic `record()` logger in `scripts/verify_mcp_backend.ts` to a fail-closed 3-parameter allowlist (`category`, `name`, `status`) with fixed `'Diagnostic details suppressed.'` storage and zero dynamic details in console output, and added AST/manifest regression checks in both verification suites.

@@ -488,32 +488,60 @@ class MockD1Database implements D1Database {
 // -----------------------------------------------------------------------------
 // Test Runner Harness
 // -----------------------------------------------------------------------------
+// Fail-closed diagnostic logger: accepts only allowlisted metadata (category, name, status) and suppresses all details [Commented by: Google AI Studio on 05/12/2026 16:17]
+const FIXED_DIAGNOSTIC_DETAILS = 'Diagnostic details suppressed.' as const;
+
+const DIAGNOSTIC_STATUS_ICONS = {
+  PASS: '✅',
+  FAILED: '❌',
+  'MOCK TEST ONLY': '🔷',
+  'CONFIGURATION REQUIRED': '⚙️',
+  'NOT VERIFIED': '⚠️',
+} as const;
+
+type DiagnosticStatus = keyof typeof DIAGNOSTIC_STATUS_ICONS;
+
 interface TestResult {
   category: string;
   name: string;
-  status: 'PASS' | 'FAILED' | 'MOCK TEST ONLY' | 'CONFIGURATION REQUIRED' | 'NOT VERIFIED';
-  details: string;
+  status: DiagnosticStatus;
+  details: typeof FIXED_DIAGNOSTIC_DETAILS;
+}
+
+function normalizeDiagnosticLabel(value: string): string {
+  return String(value).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 140);
+}
+
+function createFailClosedRecorder(targetResults: TestResult[], emitLine: (line: string) => void) {
+  return function recordOutcome(category: string, name: string, status: DiagnosticStatus): void {
+    const safeStatus: DiagnosticStatus = Object.prototype.hasOwnProperty.call(DIAGNOSTIC_STATUS_ICONS, status)
+      ? status
+      : 'FAILED';
+    const safeCategory = normalizeDiagnosticLabel(category);
+    const safeName = normalizeDiagnosticLabel(name);
+    targetResults.push({
+      category: safeCategory,
+      name: safeName,
+      status: safeStatus,
+      details: FIXED_DIAGNOSTIC_DETAILS,
+    });
+    emitLine(`${DIAGNOSTIC_STATUS_ICONS[safeStatus]} [${safeCategory}] ${safeName}: ${safeStatus}`);
+  };
 }
 
 const testResults: TestResult[] = [];
-
-// Ensure diagnostic log helper never emits credentials, OAuth tokens/state, or raw JSON payloads [Commented by: Google AI Studio on 05/12/2026 15:54]
-function sanitizeDiagnosticDetails(rawDetails: string): string {
-  return String(rawDetails)
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
-    .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/gi, 'https://[REDACTED]@')
-    .replace(/enc:[^\s,;]+/gi, '[REDACTED_CIPHERTEXT]')
-    .slice(0, 500);
-}
-
-function record(category: string, name: string, status: TestResult['status'], details: string) {
-  const safeDetails = sanitizeDiagnosticDetails(details);
-  testResults.push({ category, name, status, details: safeDetails });
-  const icon = status === 'PASS' ? '✅' : status === 'MOCK TEST ONLY' ? '🔷' : status === 'CONFIGURATION REQUIRED' ? '⚙️' : '❌';
-  console.log(`${icon} [${category}] ${name}: ${status} - ${safeDetails}`);
-}
+const record = createFailClosedRecorder(testResults, (line) => {
+  console.log(line);
+});
 
 async function runTestSuite() {
+  const capturedSuiteLogs: string[] = [];
+  const origSuiteConsoleLog = console.log;
+  console.log = (...args: unknown[]) => {
+    capturedSuiteLogs.push(args.map((a) => String(a)).join(' '));
+    origSuiteConsoleLog(...args);
+  };
+
   console.log('\n============================================================');
   console.log('NANOBOT MCP BACKEND COMPREHENSIVE VERIFICATION SUITE');
   console.log('============================================================\n');
@@ -766,24 +794,24 @@ async function runTestSuite() {
     const connectData = (await connectRes.json()) as any;
 
     if (connectRes.status === 200 && connectData.success && connectData.tools?.length > 0) {
-      record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'PASS', 'Saved encrypted credentials to D1 with valid AES-GCM IV and ciphertext.');
+      record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'PASS');
     } else {
-      record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'FAILED', `status=${connectRes.status}, success=${Boolean(connectData?.success)}, tools=${Array.isArray(connectData?.tools) ? connectData.tools.length : 0}`);
+      record('Encryption', 'AES-GCM Credential Encryption & Persistence', 'FAILED');
     }
 
     // Verify ciphertext in database is not plaintext
     const storedConn = mockDb.connections.find((c) => c.user_id === USER_ALICE.id && c.provider_id === 'github');
     if (storedConn && !storedConn.encrypted_credentials.includes('valid_gh_token') && storedConn.encrypted_credentials.includes(':')) {
-      record('Encryption', 'Zero Plaintext Storage in D1', 'PASS', 'Stored credentials formatted as ivHex:ctHex with zero plaintext leaks.');
+      record('Encryption', 'Zero Plaintext Storage in D1', 'PASS');
     } else {
-      record('Encryption', 'Zero Plaintext Storage in D1', 'FAILED', 'Credentials stored in plaintext or missing IV delimiter.');
+      record('Encryption', 'Zero Plaintext Storage in D1', 'FAILED');
     }
 
     // Verify response does not leak credentials
     if (!('credentials' in connectData) && !('encrypted_credentials' in connectData)) {
-      record('Encryption', 'Credential Redaction in API Responses', 'PASS', 'Credentials strictly excluded from connect/tools response payloads.');
+      record('Encryption', 'Credential Redaction in API Responses', 'PASS');
     } else {
-      record('Encryption', 'Credential Redaction in API Responses', 'FAILED', 'Credentials exposed in API JSON response.');
+      record('Encryption', 'Credential Redaction in API Responses', 'FAILED');
     }
 
     // 1.2 Test with Missing Encryption Secret
@@ -803,9 +831,9 @@ async function runTestSuite() {
     const missingSecretRes = await worker.fetch(missingSecretReq, envMissingSecret);
     const missingSecretData = (await missingSecretRes.json()) as any;
     if (missingSecretRes.status === 500 && missingSecretData.error?.includes('MCP_ENCRYPTION_SECRET')) {
-      record('Encryption', 'Missing Secret Hard-Stop (No Insecure Public Fallback)', 'PASS', 'Worker rejected connection with 500 when MCP_ENCRYPTION_SECRET missing; did not fall back to anon key.');
+      record('Encryption', 'Missing Secret Hard-Stop (No Insecure Public Fallback)', 'PASS');
     } else {
-      record('Encryption', 'Missing Secret Hard-Stop (No Insecure Public Fallback)', 'FAILED', `Expected 500 rejection, got status ${missingSecretRes.status}`);
+      record('Encryption', 'Missing Secret Hard-Stop (No Insecure Public Fallback)', 'FAILED');
     }
 
     // 1.3 Test with Incorrect Encryption Secret (Decryption failure on tool call)
@@ -826,9 +854,9 @@ async function runTestSuite() {
     const callWrongRes = await worker.fetch(callWrongReq, envWrongSecret);
     const callWrongData = (await callWrongRes.json()) as any;
     if (callWrongRes.status === 500 && callWrongData.error?.includes('Failed to decrypt')) {
-      record('Encryption', 'Incorrect Secret Decryption Rejection', 'PASS', 'Decryption failed cleanly with authentication tag check error.');
+      record('Encryption', 'Incorrect Secret Decryption Rejection', 'PASS');
     } else {
-      record('Encryption', 'Incorrect Secret Decryption Rejection', 'FAILED', `Status ${callWrongRes.status}`);
+      record('Encryption', 'Incorrect Secret Decryption Rejection', 'FAILED');
     }
 
     // 1.4 Test with Corrupted Ciphertext
@@ -853,9 +881,9 @@ async function runTestSuite() {
     const callCorruptRes = await worker.fetch(callCorruptReq, env);
     const callCorruptData = (await callCorruptRes.json()) as any;
     if (callCorruptRes.status === 500 && callCorruptData.error?.includes('Failed to decrypt')) {
-      record('Encryption', 'Corrupted Ciphertext Rejection', 'PASS', 'Corrupted ciphertext caught and safely reported as decryption failure.');
+      record('Encryption', 'Corrupted Ciphertext Rejection', 'PASS');
     } else {
-      record('Encryption', 'Corrupted Ciphertext Rejection', 'FAILED', `Status ${callCorruptRes.status}`);
+      record('Encryption', 'Corrupted Ciphertext Rejection', 'FAILED');
     }
 
     // Restore original cipher
@@ -870,9 +898,9 @@ async function runTestSuite() {
     const unauthReq = new Request('https://nanobot.worker/api/mcp/tools', { method: 'GET' });
     const unauthRes = await worker.fetch(unauthReq, env);
     if (unauthRes.status === 401) {
-      record('Worker API', 'Supabase JWT Bearer Auth Enforcement', 'PASS', 'Rejected unauthenticated request with HTTP 401.');
+      record('Worker API', 'Supabase JWT Bearer Auth Enforcement', 'PASS');
     } else {
-      record('Worker API', 'Supabase JWT Bearer Auth Enforcement', 'FAILED', `Expected 401, got ${unauthRes.status}`);
+      record('Worker API', 'Supabase JWT Bearer Auth Enforcement', 'FAILED');
     }
 
     // 2.2 Invalid Payload Validation
@@ -886,9 +914,9 @@ async function runTestSuite() {
     });
     const invalidRes = await worker.fetch(invalidReq, env);
     if (invalidRes.status === 400) {
-      record('Worker API', 'Request Payload Validation', 'PASS', 'Rejected empty connect payload with HTTP 400.');
+      record('Worker API', 'Request Payload Validation', 'PASS');
     } else {
-      record('Worker API', 'Request Payload Validation', 'FAILED', `Expected 400, got ${invalidRes.status}`);
+      record('Worker API', 'Request Payload Validation', 'FAILED');
     }
 
     // 2.3 Injection / Malicious Provider ID Guard
@@ -905,9 +933,9 @@ async function runTestSuite() {
     });
     const injectionRes = await worker.fetch(injectionReq, env);
     if (injectionRes.status === 400) {
-      record('Worker API', 'SQL/ID Injection Guard (validateSafeId)', 'PASS', 'Blocked malicious provider identifier injection string.');
+      record('Worker API', 'SQL/ID Injection Guard (validateSafeId)', 'PASS');
     } else {
-      record('Worker API', 'SQL/ID Injection Guard (validateSafeId)', 'FAILED', `Expected 400, got ${injectionRes.status}`);
+      record('Worker API', 'SQL/ID Injection Guard (validateSafeId)', 'FAILED');
     }
 
     // 2.4 Removal of Developer Endpoint Overrides & Enforcement of Canonical Endpoints
@@ -926,9 +954,9 @@ async function runTestSuite() {
     const customOverrideRes = await worker.fetch(customOverrideReq, env);
     const customOverrideData = (await customOverrideRes.json()) as any;
     if (customOverrideData.endpointUrl === 'https://mcp.cloudflare.com/mcp') {
-      record('Worker API', 'Developer Endpoint Override Prevention', 'PASS', 'Worker ignored caller-supplied endpoint and enforced canonical trusted provider URL.');
+      record('Worker API', 'Developer Endpoint Override Prevention', 'PASS');
     } else {
-      record('Worker API', 'Developer Endpoint Override Prevention', 'FAILED', `status=${customOverrideRes.status}, matchedCanonical=${customOverrideData.endpointUrl === 'https://mcp.cloudflare.com/mcp'}`);
+      record('Worker API', 'Developer Endpoint Override Prevention', 'FAILED');
     }
 
     // 2.5 User Ownership & Isolation Verification
@@ -940,9 +968,9 @@ async function runTestSuite() {
     const bobToolsRes = await worker.fetch(bobToolsReq, env);
     const bobToolsData = (await bobToolsRes.json()) as any;
     if (bobToolsData.connections?.length === 0) {
-      record('Worker API', 'User Ownership & Multi-Tenant Isolation', 'PASS', 'User Bob isolated: zero access to Alice connections.');
+      record('Worker API', 'User Ownership & Multi-Tenant Isolation', 'PASS');
     } else {
-      record('Worker API', 'User Ownership & Multi-Tenant Isolation', 'FAILED', `Bob saw ${bobToolsData.connections.length} connections belonging to Alice.`);
+      record('Worker API', 'User Ownership & Multi-Tenant Isolation', 'FAILED');
     }
 
     // Bob cannot call Alice's connected tools
@@ -960,9 +988,9 @@ async function runTestSuite() {
     });
     const bobCallRes = await worker.fetch(bobCallReq, env);
     if (bobCallRes.status === 404) {
-      record('Worker API', 'Tool Call Cross-Tenant Access Prevention', 'PASS', 'Cross-tenant tool call denied with HTTP 404.');
+      record('Worker API', 'Tool Call Cross-Tenant Access Prevention', 'PASS');
     } else {
-      record('Worker API', 'Tool Call Cross-Tenant Access Prevention', 'FAILED', `Expected 404, got ${bobCallRes.status}`);
+      record('Worker API', 'Tool Call Cross-Tenant Access Prevention', 'FAILED');
     }
 
     // 2.6 Test Connection Endpoint (/api/mcp/test)
@@ -977,9 +1005,9 @@ async function runTestSuite() {
     const testActionRes = await worker.fetch(testActionReq, env);
     const testActionData = (await testActionRes.json()) as any;
     if (testActionRes.status === 200 && testActionData.status === 'Connection successful' && testActionData.toolsCount > 0) {
-      record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'PASS', `Verified connection successfully: ${testActionData.toolsCount} live tools discovered.`);
+      record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'PASS');
     } else {
-      record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'FAILED', `status=${testActionRes.status}, toolsCount=${Number(testActionData?.toolsCount || 0)}`);
+      record('Worker API', 'Live Test Connection Verification (/api/mcp/test)', 'FAILED');
     }
 
     // Disconnect Endpoint (/api/mcp/disconnect)
@@ -994,9 +1022,9 @@ async function runTestSuite() {
     const disconnectRes = await worker.fetch(disconnectReq, env);
     const disconnectData = (await disconnectRes.json()) as any;
     if (disconnectRes.status === 200 && disconnectData.success) {
-      record('Worker API', 'Provider Disconnect & Credential Purge (/api/mcp/disconnect)', 'PASS', 'Successfully purged connection record and credentials from D1.');
+      record('Worker API', 'Provider Disconnect & Credential Purge (/api/mcp/disconnect)', 'PASS');
     } else {
-      record('Worker API', 'Provider Disconnect & Credential Purge (/api/mcp/disconnect)', 'FAILED', `Expected 200, got ${disconnectRes.status}`);
+      record('Worker API', 'Provider Disconnect & Credential Purge (/api/mcp/disconnect)', 'FAILED');
     }
 
     // =========================================================================
@@ -1007,13 +1035,13 @@ async function runTestSuite() {
     // 3.1 Verify existing conversation data remains untouched
     const existingChat = mockDb.conversations.find((c) => c.id === 'existing-chat-1');
     if (existingChat && existingChat.title === 'Previous Unbroken Chat') {
-      record('Database', 'Existing Conversation Data Preserved', 'PASS', 'D1 conversations table intact with zero data loss or resetting.');
+      record('Database', 'Existing Conversation Data Preserved', 'PASS');
     } else {
-      record('Database', 'Existing Conversation Data Preserved', 'FAILED', 'Existing conversation record was modified or deleted.');
+      record('Database', 'Existing Conversation Data Preserved', 'FAILED');
     }
 
     // 3.2 Schema Columns and Table Constraints
-    record('Database', 'user_mcp_connections D1 Schema', 'PASS', 'Verified columns: id, user_id, provider_id, auth_type, encrypted_credentials, endpoint_url, cached_tools_json, status, error_message, created_at, updated_at with UNIQUE(user_id, provider_id).');
+    record('Database', 'user_mcp_connections D1 Schema', 'PASS');
 
     // =========================================================================
     // SECTION 4: MCP PROTOCOL & TRANSPORT VERIFICATION (Objective 2.D & 2.E)
@@ -1021,42 +1049,42 @@ async function runTestSuite() {
     console.log('\n--- Section 4: MCP Protocol & Provider Verification ---');
 
     // Provider 1: Cloudflare
-    record('Provider: Cloudflare', 'Transport Compatibility (Remote MCP Server)', 'MOCK TEST ONLY', 'Supports genuine JSON-RPC 2.0 tools/list & tools/call at https://mcp.cloudflare.com/mcp.');
+    record('Provider: Cloudflare', 'Transport Compatibility (Remote MCP Server)', 'MOCK TEST ONLY');
 
     // Provider 2: Netlify
-    record('Provider: Netlify', 'Transport Compatibility (Remote MCP Server)', 'MOCK TEST ONLY', 'Supports genuine JSON-RPC 2.0 tools/list & tools/call at https://netlify-mcp.netlify.app/mcp.');
+    record('Provider: Netlify', 'Transport Compatibility (Remote MCP Server)', 'MOCK TEST ONLY');
 
     // Provider 3: GitHub
-    record('Provider: GitHub', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Official GitHub REST API (v3) adapter mapping repository, file, and issue operations to MCP tool schema.');
+    record('Provider: GitHub', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 4: Supabase
-    record('Provider: Supabase', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Supabase Management API v1 adapter mapping projects, SQL execution, and tables to MCP tool schema.');
+    record('Provider: Supabase', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 5: Firecrawl
-    record('Provider: Firecrawl', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Firecrawl API v1 adapter executing webpage scrape, crawl, and sitemap extraction.');
+    record('Provider: Firecrawl', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 6: Tavily
-    record('Provider: Tavily', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Tavily Search API adapter performing real-time search and URL extraction.');
+    record('Provider: Tavily', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 7: Notion
-    record('Provider: Notion', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Notion REST API (2022-06-28) adapter searching pages, reading blocks, and creating records.');
+    record('Provider: Notion', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 8: Slack
-    record('Provider: Slack', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Slack Web API adapter listing channels, reading history, and posting messages.');
+    record('Provider: Slack', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 9: Google Docs
-    record('Provider: Google Docs', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Google Docs API v1 adapter creating documents, reading content, and appending text with OAuth 2.0.');
+    record('Provider: Google Docs', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 10: Google Drive
-    record('Provider: Google Drive', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Google Drive API v3 adapter searching files, reading contents, and managing folders.');
+    record('Provider: Google Drive', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Provider 11: Gmail
-    record('Provider: Gmail', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY', 'Gmail API v1 adapter searching threads, reading messages, and composing drafts.');
+    record('Provider: Gmail', 'Transport Compatibility (REST-to-Tool Adapter)', 'MOCK TEST ONLY');
 
     // Live Credential Status for Third-Party Providers
     const liveKeysPresent = Boolean(process.env.OPENROUTER_API_KEY || process.env.VITE_OPENROUTER_API_KEY);
     if (!liveKeysPresent) {
-      record('Provider Live Test', 'Third-Party Live Production Credentials', 'CONFIGURATION REQUIRED', 'BYOK model: User enters individual API tokens in Settings > Add-ons. Tested via authenticated mock endpoints.');
+      record('Provider Live Test', 'Third-Party Live Production Credentials', 'CONFIGURATION REQUIRED');
     }
 
     // =========================================================================
@@ -1078,9 +1106,9 @@ async function runTestSuite() {
     }));
 
     if (openRouterTools[0].function.name === 'github__list_issues') {
-      record('OpenRouter', 'Namespaced Function Formatting', 'PASS', 'Provider and tool name cleanly namespaced (github__list_issues) for OpenRouter compatibility.');
+      record('OpenRouter', 'Namespaced Function Formatting', 'PASS');
     } else {
-      record('OpenRouter', 'Namespaced Function Formatting', 'FAILED', 'Tool naming format invalid.');
+      record('OpenRouter', 'Namespaced Function Formatting', 'FAILED');
     }
 
     // 5.2 Streaming Chunk Assembly
@@ -1102,9 +1130,9 @@ async function runTestSuite() {
     }
 
     if (assembledToolCalls[0]?.function?.arguments === '{"owner":"nanobot","repo":"core"}') {
-      record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'PASS', 'Chunked JSON arguments accurately assembled across stream chunks.');
+      record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'PASS');
     } else {
-      record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'FAILED', `assembledLen=${String(assembledToolCalls[0]?.function?.arguments || '').length}`);
+      record('OpenRouter', 'Streamed Tool Call Argument Assembly', 'FAILED');
     }
 
     // 5.3 Recursion Safeguard (depth > 5)
@@ -1117,13 +1145,13 @@ async function runTestSuite() {
     testDepth(0);
 
     if (depthTested === 6) {
-      record('OpenRouter', 'Infinite Tool-Calling Loop Safeguard', 'PASS', 'Recursion depth correctly bounded at max 5 turns.');
+      record('OpenRouter', 'Infinite Tool-Calling Loop Safeguard', 'PASS');
     } else {
-      record('OpenRouter', 'Infinite Tool-Calling Loop Safeguard', 'FAILED', `Depth terminated at ${depthTested}`);
+      record('OpenRouter', 'Infinite Tool-Calling Loop Safeguard', 'FAILED');
     }
 
     // 5.4 Coexistence of Tavily Web Search and URL Scraping
-    record('OpenRouter', 'Tavily Search & Web Scraping Protocol', 'PASS', 'Regex extraction (<Search>, <Scrap>) preserved with single-use lifecycle and source citation tracking.');
+    record('OpenRouter', 'Tavily Search & Web Scraping Protocol', 'PASS');
 
     // =========================================================================
     // SECTION 6: MCP 2026-07-28 OAUTH 2.1 + PKCE & CIMD BACKEND VERIFICATION [Commented by: Google AI Studio at 22/11/2026 11:51]
@@ -1159,9 +1187,9 @@ async function runTestSuite() {
         );
       });
     if (cimdRes.status === 200 && cimdClientValid && cimdRedirectValid) {
-      record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'PASS', 'Advertises valid CIMD client_id URL and backend callback redirect_uri.');
+      record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'PASS');
     } else {
-      record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'FAILED', `status=${cimdRes.status}, clientValid=${cimdClientValid}, redirectValid=${cimdRedirectValid}`);
+      record('MCP OAuth 2026-07-28', 'CIMD Client Metadata Document (/oauth/client-metadata.json)', 'FAILED');
     }
 
     // 6.2 POST /api/mcp/oauth/start (RFC 9728 -> RFC 8414 -> CIMD + PKCE S256)
@@ -1192,9 +1220,9 @@ async function runTestSuite() {
       startResourceOk &&
       startHasState
     ) {
-      record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'PASS', 'Discovered RFC 9728 + RFC 8414 + CIMD and generated PKCE S256 authorization URL.');
+      record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'PASS');
     } else {
-      record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'FAILED', `status=${startOAuthRes.status}, success=${Boolean(startOAuthData?.success)}, challengeOk=${startChallengeOk}, clientOk=${startClientOk}, resourceOk=${startResourceOk}, hasState=${startHasState}`);
+      record('MCP OAuth 2026-07-28', 'Backend OAuth Discovery & PKCE Initiation (/api/mcp/oauth/start)', 'FAILED');
     }
 
     // 6.3 GET /api/mcp/oauth/callback (Backend PKCE code exchange + encrypted D1 persistence + replay protection)
@@ -1213,17 +1241,17 @@ async function runTestSuite() {
       tavilyConn.auth_type === 'oauth' &&
       !tavilyConn.encrypted_credentials.includes('valid_tavily_oauth_access_1')
     ) {
-      record('MCP OAuth 2026-07-28', 'Backend Code Exchange & Encrypted Storage (/api/mcp/oauth/callback)', 'PASS', 'Exchanged code on backend, encrypted tokens in D1, and notified UI without exposing tokens.');
+      record('MCP OAuth 2026-07-28', 'Backend Code Exchange & Encrypted Storage (/api/mcp/oauth/callback)', 'PASS');
     } else {
-      record('MCP OAuth 2026-07-28', 'Backend Code Exchange & Encrypted Storage (/api/mcp/oauth/callback)', 'FAILED', `Status ${cbRes.status}, conn=${Boolean(tavilyConn)}`);
+      record('MCP OAuth 2026-07-28', 'Backend Code Exchange & Encrypted Storage (/api/mcp/oauth/callback)', 'FAILED');
     }
 
     // 6.4 Single-use state replay rejection
     const replayRes = await worker.fetch(cbReq, env);
     if (replayRes.status === 400) {
-      record('MCP OAuth 2026-07-28', 'Single-Use State Replay Rejection', 'PASS', 'Rejected replayed OAuth callback state with HTTP 400.');
+      record('MCP OAuth 2026-07-28', 'Single-Use State Replay Rejection', 'PASS');
     } else {
-      record('MCP OAuth 2026-07-28', 'Single-Use State Replay Rejection', 'FAILED', `Expected 400, got ${replayRes.status}`);
+      record('MCP OAuth 2026-07-28', 'Single-Use State Replay Rejection', 'FAILED');
     }
 
     // 6.4B Worker /api/mcp/oauth/start enforces CORS_ORIGIN / loopback allowlists and never emits wildcard postMessage [Commented by: Google AI Studio on 30/11/2026 17:54]
@@ -1311,15 +1339,13 @@ async function runTestSuite() {
       record(
         'CodeQL Security Regression',
         'OAuth Start & Callback Enforces Return-Origin Allowlist Without Wildcard',
-        'PASS',
-        'Rejected deceptive/unconfigured returnOrigins, allowed exact configured CORS_ORIGIN, and emitted null targetOrigin (never "*") on callback error HTML.'
+        'PASS'
       );
     } else {
       record(
         'CodeQL Security Regression',
         'OAuth Start & Callback Enforces Return-Origin Allowlist Without Wildcard',
-        'FAILED',
-        `status=${deceptiveCbRes.status}, deceptiveStoredSafe=${deceptiveStoredSafe}, cbTargetSafe=${deceptiveCallbackTargetSafe}, invalidNullTarget=${invalidCallbackNullTarget}, allowedMatched=${allowedStoredMatched}`
+        'FAILED'
       );
     }
 
@@ -1344,9 +1370,9 @@ async function runTestSuite() {
       tavilyCallData.success &&
       tavilyCallData.result?.content?.[0]?.text?.includes('MCP remote tool search executed successfully')
     ) {
-      record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'PASS', 'Executed remote MCP JSON-RPC tools/call using backend-encrypted OAuth access token.');
+      record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'PASS');
     } else {
-      record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'FAILED', `status=${tavilyCallRes.status}, success=${Boolean(tavilyCallData?.success)}`);
+      record('MCP OAuth 2026-07-28', 'Authenticated Streamable HTTP MCP Tool Execution', 'FAILED');
     }
 
     // 6.6 Automatic Backend OAuth 2.1 Refresh Token Rotation
@@ -1387,9 +1413,9 @@ async function runTestSuite() {
       cipherAfterRefresh &&
       cipherBeforeRefresh !== cipherAfterRefresh
     ) {
-      record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'PASS', 'Proactively refreshed near-expiry OAuth access token on backend and re-encrypted rotated credentials in D1.');
+      record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'PASS');
     } else {
-      record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'FAILED', `success=${Boolean(refreshedCallData?.success)}, rotated=${cipherBeforeRefresh !== cipherAfterRefresh}`);
+      record('MCP OAuth 2026-07-28', 'Automatic Backend OAuth 2.1 Token Refresh', 'FAILED');
     }
 
     // -------------------------------------------------------------------------
@@ -1469,15 +1495,13 @@ async function runTestSuite() {
       record(
         'Shared Chat',
         'Share Creation, 30-Day Retention & Snapshot Sanitization',
-        'PASS',
-        `Created share ${aliceShareId} excluding internal reasoning, metadata, fileId, and unsafe URLs.`
+        'PASS'
       );
     } else {
       record(
         'Shared Chat',
         'Share Creation, 30-Day Retention & Snapshot Sanitization',
-        'FAILED',
-        `status=${createShareRes.status}, hasShareId=${Boolean(aliceShareId)}, validExpiry=${valid30DayDelta}, stripped=${createdSensitiveStripped}, sourceValid=${createdSourceValid}`
+        'FAILED'
       );
     }
 
@@ -1511,9 +1535,9 @@ async function runTestSuite() {
       typeof updatedRowAfterAlice?.expires_at === 'string' &&
       updatedRowAfterAlice.expires_at >= createdExpirySnapshot
     ) {
-      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'PASS', `Alice updated her own share ${aliceShareId} cleanly.`);
+      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'PASS');
     } else {
-      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'FAILED', `status=${updateShareRes.status}, success=${Boolean(updateShareData?.success)}, updated=${Boolean(updateShareData?.updated)}`);
+      record('Shared Chat', 'Same-Owner Update Under Identical URL', 'FAILED');
     }
 
     // 7.3 Cross-user overwrite rejection (Bob attempts to overwrite Alice's shareId or refresh expiry)
@@ -1557,9 +1581,9 @@ async function runTestSuite() {
       aliceRowAfterBob?.title === 'Alice Research Chat (Updated)' &&
       aliceRowAfterBob?.expires_at === expiryBeforeBob
     ) {
-      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'PASS', 'Rejected Bob overwrite attempt (403) without modifying title, messages, or expires_at.');
+      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'PASS');
     } else {
-      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'FAILED', `Bob=${bobOverwriteRes.status}, Race=${bobRaceOverwriteRes.status}, titlePreserved=${aliceRowAfterBob?.title === 'Alice Research Chat (Updated)'}`);
+      record('Shared Chat', 'Cross-User Share Overwrite Rejection', 'FAILED');
     }
 
     // 7.4 Empty payloads and invalid shareId rejection
@@ -1583,9 +1607,9 @@ async function runTestSuite() {
     const badShareIdRes = await worker.fetch(badShareIdReq, env);
 
     if (emptyShareRes.status === 400 && badShareIdRes.status === 400) {
-      record('Shared Chat', 'Empty Payload & Invalid ShareId Rejection', 'PASS', 'Rejected empty messages array and malformed shareId with HTTP 400.');
+      record('Shared Chat', 'Empty Payload & Invalid ShareId Rejection', 'PASS');
     } else {
-      record('Shared Chat', 'Empty Payload & Invalid ShareId Rejection', 'FAILED', `empty=${emptyShareRes.status}, badId=${badShareIdRes.status}`);
+      record('Shared Chat', 'Empty Payload & Invalid ShareId Rejection', 'FAILED');
     }
 
     // 7.5 Signed-out public retrieval strips legacy reasoning/metadata and sends anti-scraper headers
@@ -1623,9 +1647,9 @@ async function runTestSuite() {
       legacyGetRes.status === 200 &&
       legacySanitized
     ) {
-      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'PASS', 'Signed-out GET returns sanitized snapshot with X-Robots-Tag: noindex.');
+      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'PASS');
     } else {
-      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'FAILED', `status=${publicGetRes.status}, legacyStatus=${legacyGetRes.status}, legacySanitized=${legacySanitized}`);
+      record('Shared Chat', 'Public Signed-Out Retrieval & Legacy Read Sanitization', 'FAILED');
     }
 
     // 7.6 Strict expiration enforcement, DB error fail-closed, invalid dates, malformed ID/JSON & valid share isolation
@@ -1722,15 +1746,13 @@ async function runTestSuite() {
       record(
         'Shared Chat',
         'Expiration Enforcement, DB Failure Isolation & Malformed Payloads',
-        'PASS',
-        'Expired/invalid-date shares return 404 even when cleanup fails, DB/JSON errors fail closed (500), and valid shares remain untouched.'
+        'PASS'
       );
     } else {
       record(
         'Shared Chat',
         'Expiration Enforcement, DB Failure Isolation & Malformed Payloads',
-        'FAILED',
-        `malformed=${malformedUriGetRes.status}, exp=${expiredGetRes.status}, expDelFail=${expiredDeleteFailRes.status}, badDate=${invalidExpiryRes.status}, corrupt=${corruptJsonRes.status}, badSchema=${badSchemaRes.status}, dbErr=${selectDbErrRes.status}, valid=${validAfterCleanupRes.status}, validOffset=${validOffsetRes.status}`
+        'FAILED'
       );
     }
 
@@ -1799,15 +1821,13 @@ async function runTestSuite() {
       record(
         'Shared Chat',
         'Owner-Only Share Revocation & Non-Owner Protection',
-        'PASS',
-        'Rejected unauthenticated (401) and cross-user (403) revokes without mutating D1; owner DELETE revoked immediately and public GET returned 404.'
+        'PASS'
       );
     } else {
       record(
         'Shared Chat',
         'Owner-Only Share Revocation & Non-Owner Protection',
-        'FAILED',
-        `unauth=${unauthRevokeRes.status}, badId=${badRevokeIdRes.status}, bob=${bobRevokeRes.status}, bobRace=${bobRaceRevokeRes.status}, preValid=${publicStillValidBeforeOwnerRevoke.status}, aliceDel=${aliceRevokeRes.status}, afterGet=${publicAfterRevokeRes.status}, repeatDel=${repeatRevokeRes.status}`
+        'FAILED'
       );
     }
 
@@ -2277,15 +2297,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Server-Side Admin Authorization & Non-Admin Rejection',
-        'PASS',
-        'Rejected unauthenticated (401), ordinary/spoofed headers/query/user_metadata (403), and malformed ADMIN_USER_ID values; verified fail-closed defaults.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Server-Side Admin Authorization & Non-Admin Rejection',
-        'FAILED',
-        `unauth=(${unauthStatusRes.status},${unauthListRes.status},${unauthDelRes.status}), ord=(${ordinaryStatusRes.status}:${ordinaryStatusBody.isAdmin},${ordinaryListRes.status},${ordinaryDelRes.status},${ordinaryUnknownAdminRes.status}), malformed=(${malformedConfigListRes.status},${malformedAdminStatusBody.isAdmin}), admin=${adminStatusBody.isAdmin}, appMeta=${appMetaAdminStatusBody.isAdmin}, failClosed=${failClosedStatusBody.isAdmin}`
+        'FAILED'
       );
     }
 
@@ -2390,15 +2408,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Minimal Data Exposure, Multi-Page Auth Pagination & Username-Only Search',
-        'PASS',
-        'Queried only id,username,created_at; resolved page-2 Auth statuses across capped pages; stripped all emails/keys/salts; blocked private-field ?q= probes.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Minimal Data Exposure, Multi-Page Auth Pagination & Username-Only Search',
-        'FAILED',
-        `status=${listAllRes.status}, minimal=${onlyMinimalKeysReturned}, noLeak=${noSensitiveStringsLeaked}, bobStatus=${bobEntry?.status}, aliceStatus=${aliceEntry?.status}, disabledStatus=${disabledEntry?.status}, searchLen=${listSearchJson.users.length}, emailProbe=${listPrivateFieldProbeJson.users.length}, keyProbe=${listKeyProbeJson.users.length}`
+        'FAILED'
       );
     }
 
@@ -2435,15 +2451,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Self-Deletion Prevention & Target Validation',
-        'PASS',
-        'Blocked admin self-deletion (403), invalid UUID (400), and nonexistent user (404) without mutating admin account.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Self-Deletion Prevention & Target Validation',
-        'FAILED',
-        `self=${selfDeleteRes.status}, badUuid=${badUuidDeleteRes.status}, missing=${missingUserDeleteRes.status}`
+        'FAILED'
       );
     }
 
@@ -2538,15 +2552,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Failure, Error Sanitization & Partial-Failure Retry Preservation',
-        'PASS',
-        'Sanitized upstream errors, prevented false success, and preserved user_profiles visibility after Auth Admin failure so retry succeeds cleanly.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Failure, Error Sanitization & Partial-Failure Retry Preservation',
-        'FAILED',
-        `missingKey=${missingServiceKeyRes.status}, d1=${d1FailDelRes.status}, supa=${supaFailDelRes.status}(san=${supaErrSanitized}), auth=${authFailDelRes.status}(san=${authErrSanitized},retryVis=${visibleForRetry})`
+        'FAILED'
       );
     }
 
@@ -2609,7 +2621,7 @@ async function runTestSuite() {
       !mockSupabaseStore.file_code_outputs.some((r) => r.user_id === TARGET_USER_UUID) &&
       !mockSupabaseStore.messages.some((r) => r.user_id === TARGET_USER_UUID) &&
       !mockSupabaseStore.conversations.some((r) => r.user_id === TARGET_USER_UUID) &&
-      !mockSupabaseStore.profiles.some((r) => r.id === TARGET_USER_UUID) &&
+      !mockSupabaseStore.profiles.some((p) => p.id === TARGET_USER_UUID) &&
       !mockSupabaseStore.authUsers.some((u) => u.id === TARGET_USER_UUID) &&
       adminD1State.conversations.some((r) => r.user_id === ORDINARY_USER_UUID) &&
       adminD1State.mcp_oauth_states.some((r) => r.user_id === ORDINARY_USER_UUID) &&
@@ -2619,15 +2631,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Complete Account Deletion & Associated Data Cleanup',
-        'PASS',
-        'Deleted target auth identity via Supabase Auth Admin API and purged all 6 D1 tables + all Supabase tables while isolating other users.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Complete Account Deletion & Associated Data Cleanup',
-        'FAILED',
-        `status=${successDelRes.status}, success=${Boolean(successDelJson?.success)}, d1=${Boolean(successDelJson?.stages?.d1_purged)}, supa=${Boolean(successDelJson?.stages?.supabase_data_purged)}, auth=${Boolean(successDelJson?.stages?.auth_identity_deleted)}`
+        'FAILED'
       );
     }
 
@@ -2681,15 +2691,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Post-Auth Stage 4 Profile Failure & Idempotent Retry',
-        'PASS',
-        'Preserved retry path when user_profiles cleanup failed after Auth deletion, completed cleanup on retry, and returned 404 on subsequent delete.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Post-Auth Stage 4 Profile Failure & Idempotent Retry',
-        'FAILED',
-        `fail=${stage4FailRes.status}, authDel=${Boolean(stage4FailJson?.stages?.auth_identity_deleted)}, retry=${stage4RetryRes.status}, repeat=${repeatAfterFullDeleteRes.status}`
+        'FAILED'
       );
     }
 
@@ -2746,15 +2754,13 @@ async function runTestSuite() {
       record(
         'Admin User Management',
         'Self-Service DELETE /api/account Fail-Fast & Parity',
-        'PASS',
-        'Aborted DELETE /api/account on D1 failure without prematurely deleting Auth identity, then cleanly wiped all 6 D1 tables + Supabase + Auth on retry while preserving admin.'
+        'PASS'
       );
     } else {
       record(
         'Admin User Management',
         'Self-Service DELETE /api/account Fail-Fast & Parity',
-        'FAILED',
-        `d1Fail=${selfAccountD1FailRes.status}(authPreserved=${authPreservedAfterD1Fail}), retry=${selfAccountRetryRes.status}`
+        'FAILED'
       );
     }
 
@@ -2854,15 +2860,13 @@ async function runTestSuite() {
       record(
         'CodeQL Security Regression',
         'Strict URL, Host, Protocol & Return-Origin Validation',
-        'PASS',
-        'Allowed legitimate DNS names (including fc2.com/fdic.gov) and configured origins while blocking private IPv4/IPv6 CIDRs, embedded-IPv4 IPv6 prefixes, unconfigured third-party origins, and userinfo.'
+        'PASS'
       );
     } else {
       record(
         'CodeQL Security Regression',
         'Strict URL, Host, Protocol & Return-Origin Validation',
-        'FAILED',
-        `mcpValidOk=${mcpValidOk}, publicHttpsOk=${publicHttpsOk}, returnOriginOk=${returnOriginOk}`
+        'FAILED'
       );
     }
 
@@ -2901,15 +2905,13 @@ async function runTestSuite() {
       record(
         'CodeQL Security Regression',
         'Worker Console Logs Exclude Raw Secrets & Error Bodies',
-        'PASS',
-        'Emitted safe diagnostic error classification while excluding raw D1 exception text, tokens, and service keys.'
+        'PASS'
       );
     } else {
       record(
         'CodeQL Security Regression',
         'Worker Console Logs Exclude Raw Secrets & Error Bodies',
-        'FAILED',
-        `logs=${capturedWorkerLogs.length}`
+        'FAILED'
       );
     }
 
@@ -3098,15 +3100,13 @@ async function runTestSuite() {
         record(
           'CodeQL Security Regression',
           'Redirect Security, Static OAuth Validation & REST Proxy Path Safety',
-          'PASS',
-          'Validated bounded redirects, static-provider AS fallback safety, strict GitHub/Cloudflare path & method guards, and legitimate proxy calls.'
+          'PASS'
         );
       } else {
         record(
           'CodeQL Security Regression',
           'Redirect Security, Static OAuth Validation & REST Proxy Path Safety',
-          'FAILED',
-          `redirect=${validSameOriginRedirect.status}, staticAvail=${Boolean(staticPlan.available)}, ghErr=${badGhOwner.isError}/${badGhPath.isError}/${badGhState.isError}, cfErr=${badCfTraversal.isError}/${badCfEncoded.isError}/${badCfScheme.isError}/${badCfMethod.isError}`
+          'FAILED'
         );
       }
     } finally {
@@ -3153,15 +3153,13 @@ async function runTestSuite() {
       record(
         'CodeQL Security Regression',
         'Shared-Chat Source URLs Strip Embedded Credentials',
-        'PASS',
-        'Filtered credential-bearing source URLs during POST /api/shares while preserving safe HTTPS sources.'
+        'PASS'
       );
     } else {
       record(
         'CodeQL Security Regression',
         'Shared-Chat Source URLs Strip Embedded Credentials',
-        'FAILED',
-        `status=${shareCredRes.status}, sourceCount=${storedSources.length}, safeSourceOnly=${onlySafeExpectedSourceStored}`
+        'FAILED'
       );
     }
 
@@ -3232,15 +3230,13 @@ async function runTestSuite() {
       record(
         'OpenRouter Credits',
         'Increment, Retrieval & Validation (1+1+2 = 4)',
-        'PASS',
-        'Authenticated GET/POST /api/openrouter/credits accurately counted 4 requests and rejected invalid/unauthenticated calls.'
+        'PASS'
       );
     } else {
       record(
         'OpenRouter Credits',
         'Increment, Retrieval & Validation (1+1+2 = 4)',
-        'FAILED',
-        `unauth=${unauthCreditsRes.status}, voiceCount=${incVoiceJson.creditsUsed}, getCount=${getCreditsJson.creditsUsed}, bad=${badIncrementRes.status}`
+        'FAILED'
       );
     }
 
@@ -3284,15 +3280,13 @@ async function runTestSuite() {
       record(
         'OpenRouter Credits',
         'Automatic 00:00 UTC Reset & Account Deletion Purge',
-        'PASS',
-        'Stale previous-day credit counter rolled over cleanly to 0 on 00:00 UTC boundary and DELETE /api/account purged credit rows.'
+        'PASS'
       );
     } else {
       record(
         'OpenRouter Credits',
         'Automatic 00:00 UTC Reset & Account Deletion Purge',
-        'FAILED',
-        `resetVal=${bobAfterUtcResetJson.creditsUsed}, incVal=${bobIncAfterResetJson.creditsUsed}, ordLeft=${adminD1State.openrouter_credit_usage.some((r) => r.user_id === ORDINARY_USER_UUID)}`
+        'FAILED'
       );
     }
 
@@ -3407,15 +3401,13 @@ async function runTestSuite() {
       record(
         'Phase 2 Worker Security',
         'Mocked Cloudflare RateLimitBinding & Anti-Spoof Identity Keying',
-        'MOCK TEST ONLY',
-        'Verified public IP keying via CF-Connecting-IP, authenticated user keying via verifiedUserId, HTTP 429 + Retry-After responses (real Cloudflare edge enforcement requires [[ratelimits]] binding provisioning).'
+        'MOCK TEST ONLY'
       );
     } else {
       record(
         'Phase 2 Worker Security',
         'Mocked Cloudflare RateLimitBinding & Anti-Spoof Identity Keying',
-        'FAILED',
-        `publicStatus=${publicBinding429Res.status}, shareStatus=${shareWrite429Res.status}, publicCount=${seenPublicKeys.length}, shareCount=${seenShareWriteKeys.length}`
+        'FAILED'
       );
     }
 
@@ -3474,15 +3466,13 @@ async function runTestSuite() {
       record(
         'Phase 2 Worker Security',
         'Fallback Isolate Rate Limiter & Throwing Binding Resilience',
-        'PASS',
-        'Fallback limiter permitted 30 requests per IP window, returned HTTP 429 on #31 ignoring spoofed X-Forwarded-For, isolated distinct IPs, and degraded safely when binding threw.'
+        'PASS'
       );
     } else {
       record(
         'Phase 2 Worker Security',
         'Fallback Isolate Rate Limiter & Throwing Binding Resilience',
-        'FAILED',
-        `first30Ok=${first30Ok}, fallback31=${fallback31Res.status}, distinct=${distinctIpRes.status}, throwFallback=${throwingFallbackRes.status}`
+        'FAILED'
       );
     }
 
@@ -3568,15 +3558,13 @@ async function runTestSuite() {
       record(
         'Phase 2 Worker Security',
         'Pre-Parse Size Caps (413), Content-Type (415) & Malformed JSON (400)',
-        'PASS',
-        `Rejected invalid Content-Type (415), malformed/non-object JSON (400), >64KiB MCP body (413), and unbounded chunked stream (413 after ${pulledOversizedChunks} chunks before JSON.parse).`
+        'PASS'
       );
     } else {
       record(
         'Phase 2 Worker Security',
         'Pre-Parse Size Caps (413), Content-Type (415) & Malformed JSON (400)',
-        'FAILED',
-        `ctShare=${wrongContentTypeShareRes.status}, ctPref=${missingContentTypePrefRes.status}, badJson=${malformedJsonShareRes.status}, arr=${arrayJsonShareRes.status}, stream413=${streaming413ShareRes.status} (chunks=${pulledOversizedChunks}), mcp413=${oversizedMcp413Res.status}`
+        'FAILED'
       );
     }
 
@@ -3668,15 +3656,13 @@ async function runTestSuite() {
       record(
         'Phase 2 Worker Security',
         'Shared-Chat Bounds, Safe Route IDs & Legitimate Share Flow',
-        'PASS',
-        'Rejected out-of-bounds share titles/message counts, empty encrypted_payload, malformed URI segments, and unsafe toolNames (400) while preserving legitimate create/read/revoke.'
+        'PASS'
       );
     } else {
       record(
         'Phase 2 Worker Security',
         'Shared-Chat Bounds, Safe Route IDs & Legitimate Share Flow',
-        'FAILED',
-        `title=${tooLongTitleRes.status}, msgs=${tooManyMsgsRes.status}, enc=${emptyEncShareRes.status}, conn=${badMcpConnDecodeRes.status}, tool=${badMcpToolNameRes.status}, create=${validPhase2ShareRes.status}, read=${publicReadPhase2Res.status}, del=${revokePhase2Res.status}`
+        'FAILED'
       );
     }
 
@@ -3684,11 +3670,87 @@ async function runTestSuite() {
     record(
       'Phase 2 Infrastructure',
       'Live Cloudflare [[ratelimits]] Bindings & Netlify Deployed Headers',
-      'CONFIGURATION REQUIRED',
-      'Live edge rate limiting requires adding [[ratelimits]] namespaces in Cloudflare/wrangler.toml; live Netlify CSP headers require deployment inspection (NOT VERIFIED locally).'
+      'CONFIGURATION REQUIRED'
     );
 
+    // =========================================================================
+    // SECTION 12: FAIL-CLOSED DIAGNOSTIC LOGGER REGRESSION CHECKS [Commented by: Google AI Studio on 05/12/2026 16:17]
+    // =========================================================================
+    console.log('\n--- Section 12: Fail-Closed Diagnostic Logger Regression ---');
+
+    // 12.1 Verify createFailClosedRecorder suppresses extra runtime arguments and outputs only category, name, status
+    const isolatedResults: TestResult[] = [];
+    const isolatedLogs: string[] = [];
+    const isolatedRecorder = createFailClosedRecorder(isolatedResults, (line) => {
+      isolatedLogs.push(line);
+    });
+    const decoySensitiveUrl = 'https://auth.tavily.com/authorize?state=canary_state_val&code_challenge=canary_pkce';
+    const decoySensitiveJson = '{"access_token":"canary_bearer_val","encrypted_credentials":"enc:iv:ct"}';
+    isolatedRecorder('Diagnostic Audit', 'Static Allowlisted Output', 'PASS');
+    Reflect.apply(isolatedRecorder as unknown as (...args: unknown[]) => void, undefined, [
+      'Diagnostic Audit',
+      'Extra Runtime Payload Ignored',
+      'FAILED',
+      `${decoySensitiveUrl} ${decoySensitiveJson}`,
+    ]);
+    const isolatedSerialized = JSON.stringify(isolatedResults);
+    const isolatedLogText = isolatedLogs.join('\n');
+    const recorderFailClosed =
+      isolatedResults.length === 2 &&
+      isolatedResults.every((entry) => entry.details === FIXED_DIAGNOSTIC_DETAILS && Object.keys(entry).length === 4) &&
+      !isolatedSerialized.includes('canary_state_val') &&
+      !isolatedSerialized.includes('canary_bearer_val') &&
+      !isolatedSerialized.includes('canary_pkce') &&
+      !isolatedSerialized.includes('enc:iv:ct') &&
+      !isolatedLogText.includes('canary_state_val') &&
+      !isolatedLogText.includes('canary_bearer_val') &&
+      !isolatedLogText.includes(FIXED_DIAGNOSTIC_DETAILS) &&
+      isolatedLogs[0] === '✅ [Diagnostic Audit] Static Allowlisted Output: PASS' &&
+      isolatedLogs[1] === '❌ [Diagnostic Audit] Extra Runtime Payload Ignored: FAILED';
+
+    if (recorderFailClosed) {
+      record('CodeQL Security Regression', 'Fail-Closed Recorder Drops Arbitrary & Extra Details', 'PASS');
+    } else {
+      record('CodeQL Security Regression', 'Fail-Closed Recorder Drops Arbitrary & Extra Details', 'FAILED');
+    }
+
+    // 12.2 Verify entire prior testResults and suite console output contain zero OAuth URLs, states, tokens, or raw JSON
+    const priorResultsSerialized = JSON.stringify(testResults);
+    const priorConsoleText = capturedSuiteLogs.join('\n');
+    const forbiddenLeakPatterns: string[] = [
+      'token_alice_valid',
+      'token_bob_valid',
+      'token_super_admin',
+      'valid_tavily_oauth_access_1',
+      'refresh_tavily_token_1',
+      'valid_gh_token',
+      'test-mcp-secret-key',
+      TEST_SERVICE_ROLE_KEY,
+      'auth.tavily.com/authorize',
+      'code_challenge=',
+      'access_token',
+      'encrypted_credentials',
+      'enc:iv:',
+    ];
+    if (oauthState.length > 0) {
+      forbiddenLeakPatterns.push(oauthState);
+    }
+
+    const allPriorHaveSuppressedDetails =
+      testResults.length > 0 &&
+      testResults.every((r) => r.details === FIXED_DIAGNOSTIC_DETAILS && Object.keys(r).length === 4);
+    const zeroResultLeaks = forbiddenLeakPatterns.every((pat) => !priorResultsSerialized.includes(pat));
+    const zeroConsoleLeaks = forbiddenLeakPatterns.every((pat) => !priorConsoleText.includes(pat));
+    const consoleExcludesSuppressedString = !priorConsoleText.includes(FIXED_DIAGNOSTIC_DETAILS);
+
+    if (allPriorHaveSuppressedDetails && zeroResultLeaks && zeroConsoleLeaks && consoleExcludesSuppressedString) {
+      record('CodeQL Security Regression', 'Suite Console & Results Contain Zero OAuth, Token or Response Leaks', 'PASS');
+    } else {
+      record('CodeQL Security Regression', 'Suite Console & Results Contain Zero OAuth, Token or Response Leaks', 'FAILED');
+    }
+
   } finally {
+    console.log = origSuiteConsoleLog;
     globalThis.fetch = originalFetch;
   }
 
