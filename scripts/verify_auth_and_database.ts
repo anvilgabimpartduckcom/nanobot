@@ -157,11 +157,12 @@ async function runAuthAndDatabaseTests() {
   console.log('\n--- 3. Strict Absence of Email Column in Profiles ---');
 
   assert(
+    schemaSql.includes('auth_email TEXT') &&
     !schemaSql.includes('email TEXT UNIQUE NOT NULL') &&
     !schemaSql.includes('email TEXT NOT NULL') &&
-    (schemaSql.includes('DROP COLUMN email CASCADE') || schemaSql.includes('ALTER COLUMN email DROP NOT NULL')),
-    'No Email Column in schema.sql Table Definition',
-    'public.user_profiles table definition excludes email and non-destructively preserves legacy email data.'
+    !schemaSql.includes('DROP COLUMN email'),
+    'No Personal Email Column in Canonical Profile Schema',
+    'Canonical public.user_profiles stores only the randomized internal auth_email mapping and no personal email field.'
   );
 
   assert(
@@ -447,7 +448,7 @@ async function runAuthAndDatabaseTests() {
   assert(
     activePrivacyMigration.includes('DROP POLICY IF EXISTS "Users can manage own chats"') &&
     activePrivacyMigration.includes('GRANT SELECT, DELETE ON TABLE public.chats TO authenticated') &&
-    activePrivacyMigration.includes('Do not create Supabase conversations/messages/file outputs') &&
+    activePrivacyMigration.toLowerCase().includes('do not create supabase conversations/messages/file outputs') &&
     !schemaSql.includes('public.chats'),
     'Active H-5 Migration Retires Legacy Chat Writes Without Deleting Rows',
     'The new migration removes authenticated chat writes, retains owner read/delete access for legacy rows, and the canonical schema excludes chat storage.'
