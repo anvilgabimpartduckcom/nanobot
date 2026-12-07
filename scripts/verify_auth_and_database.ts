@@ -293,9 +293,13 @@ async function runAuthAndDatabaseTests() {
   const aboutModalContent = fs.readFileSync(aboutModalPath, 'utf8');
 
   assert(
-    schemaSql.includes('CREATE OR REPLACE FUNCTION public.save_conversation_and_messages'),
-    'Database Schema Left Intact Non-Destructively',
-    'schema.sql keeps legacy definitions intact without destructive schema modifications under H-5.'
+    schemaSql.includes('CREATE TABLE IF NOT EXISTS public.user_profiles') &&
+    !schemaSql.includes('CREATE TABLE IF NOT EXISTS public.conversations') &&
+    !schemaSql.includes('CREATE TABLE IF NOT EXISTS public.messages') &&
+    !schemaSql.includes('CREATE TABLE IF NOT EXISTS public.file_code_outputs') &&
+    !schemaSql.includes('save_conversation_and_messages'),
+    'Canonical Supabase Schema Excludes Cloud Chat Persistence',
+    'Fresh Supabase schema contains account profiles only; regular/incognito chats remain local and shared chats remain in Cloudflare.'
   );
 
   // Verify frontend no longer calls Supabase RPC or tables for conversation/message persistence [Commented by: Google AI Studio on 28/11/2026 07:35]
@@ -323,16 +327,10 @@ async function runAuthAndDatabaseTests() {
   console.log('\n--- 7. Database-Level Ownership Enforcement ---');
 
   assert(
-    schemaSql.includes('CONSTRAINT uq_conversations_id_user UNIQUE (id, user_id)'),
-    'Composite Unique Constraint on Conversations',
-    'public.conversations has UNIQUE (id, user_id) constraint.'
-  );
-
-  assert(
-    schemaSql.includes('FOREIGN KEY (conversation_id, user_id)') &&
-    schemaSql.includes('REFERENCES public.conversations(id, user_id) ON DELETE CASCADE'),
-    'Composite Foreign Key on Messages Table',
-    'public.messages strictly enforces (conversation_id, user_id) references conversations(id, user_id).'
+    schemaSql.includes('REFERENCES auth.users(id) ON DELETE CASCADE') &&
+    schemaSql.includes('CREATE UNIQUE INDEX IF NOT EXISTS uq_user_profiles_lower_username'),
+    'Profile Identity Ownership & Case-Insensitive Username Uniqueness',
+    'user_profiles is tied to auth.users with cascade deletion and a case-insensitive username uniqueness index.'
   );
 
   // =========================================================================
@@ -342,23 +340,12 @@ async function runAuthAndDatabaseTests() {
 
   assert(
     schemaSql.includes('CREATE OR REPLACE FUNCTION public.check_username_available') &&
-    schemaSql.includes('SET search_path = public, auth'),
-    'check_username_available Fixed search_path',
-    'check_username_available explicitly sets search_path = public, auth.'
-  );
-
-  assert(
-    schemaSql.includes('CREATE OR REPLACE FUNCTION public.save_conversation_and_messages') &&
-    schemaSql.includes('SET search_path = public, auth'),
-    'save_conversation_and_messages Fixed search_path',
-    'save_conversation_and_messages explicitly sets search_path = public, auth.'
-  );
-
-  assert(
-    schemaSql.includes('CREATE OR REPLACE FUNCTION public.delete_user_account') &&
-    schemaSql.includes('SET search_path = public, auth'),
-    'delete_user_account Fixed search_path',
-    'delete_user_account explicitly sets search_path = public, auth.'
+    schemaSql.includes('SET search_path = \'\'') &&
+    schemaSql.includes('CREATE OR REPLACE FUNCTION public.get_auth_email_for_username') &&
+    !schemaSql.includes('save_conversation_and_messages') &&
+    !schemaSql.includes('CREATE OR REPLACE FUNCTION public.delete_user_account'),
+    'Auth RPCs Use Empty Fixed search_path Without Cloud Chat RPCs',
+    'Both SECURITY DEFINER auth RPCs pin an empty search_path; obsolete cloud-chat and profile-deletion RPCs are absent.'
   );
 
   // =========================================================================
@@ -387,13 +374,12 @@ async function runAuthAndDatabaseTests() {
   console.log('\n--- 10. Safe Account Deletion & Session Restore Handling ---');
 
   assert(
-    schemaSql.includes('CREATE OR REPLACE FUNCTION public.delete_user_account()') &&
-    schemaSql.includes('DELETE FROM public.file_code_outputs WHERE user_id = v_user_id;') &&
-    schemaSql.includes('DELETE FROM public.messages WHERE user_id = v_user_id;') &&
-    schemaSql.includes('DELETE FROM public.conversations WHERE user_id = v_user_id;') &&
-    schemaSql.includes('DELETE FROM public.user_profiles WHERE id = v_user_id;'),
-    'delete_user_account RPC Cascades All Data Safely',
-    'Database RPC cleans up file code outputs, messages, conversations, and user profile.'
+    schemaSql.includes('REFERENCES auth.users(id) ON DELETE CASCADE') &&
+    !schemaSql.includes('CREATE OR REPLACE FUNCTION public.delete_user_account()') &&
+    workerTs.includes('pathname === \'/api/account\' && request.method === \'DELETE\'') &&
+    workerTs.includes('env.SUPABASE_SERVICE_ROLE_KEY'),
+    'Account Deletion Uses Auth Cascade & Cloudflare Worker',
+    'Auth identity deletion cascades the profile; the Worker handles D1 cleanup and Supabase Auth Admin deletion.'
   );
 
   assert(
@@ -454,11 +440,17 @@ async function runAuthAndDatabaseTests() {
     'Migration script strictly protects legacy chats table without dropping and applies RLS.'
   );
 
+  const activePrivacyMigrationPath = path.resolve(process.cwd(), 'supabase/migrations/20261207172658_reconcile_auth_profile_schema_without_cloud_chat_storage.sql');
+  const activePrivacyMigration = fs.existsSync(activePrivacyMigrationPath)
+    ? fs.readFileSync(activePrivacyMigrationPath, 'utf8')
+    : '';
   assert(
-    schemaSql.includes('DELETE FROM public.chats WHERE user_id = v_user_id;') &&
-    migrationSql.includes('DELETE FROM public.chats WHERE user_id = v_user_id;'),
-    'delete_user_account RPC Cleans Up Legacy chats If Present',
-    'RPC checks if chats table exists and cascades user chat records safely.'
+    activePrivacyMigration.includes('DROP POLICY IF EXISTS "Users can manage own chats"') &&
+    activePrivacyMigration.includes('GRANT SELECT, DELETE ON TABLE public.chats TO authenticated') &&
+    activePrivacyMigration.includes('Do not create Supabase conversations/messages/file outputs') &&
+    !schemaSql.includes('public.chats'),
+    'Active H-5 Migration Retires Legacy Chat Writes Without Deleting Rows',
+    'The new migration removes authenticated chat writes, retains owner read/delete access for legacy rows, and the canonical schema excludes chat storage.'
   );
 
   // Frontend must never read/import from legacy remote chats, conversations, or file_code_outputs under H-5 [Commented by: Google AI Studio on 28/11/2026 07:35]
