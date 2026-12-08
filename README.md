@@ -42,16 +42,17 @@ nanobot/                                      # Privacy-first, source-available 
 │   ├── verify_auth_and_database.ts           # Supabase Auth, PostgreSQL schema, RLS, encryption, JSON export, shared-chat, clean logout, and H-5 local-first privacy regression suite
 │   └── verify_mcp_backend.ts                 # Mocked Cloudflare Worker MCP, D1, AES-GCM crypto, OAuth 2.1 + PKCE, and shared-chat test suite
 ├── src/                                      # Frontend React + TypeScript application source directory
-│   ├── App.tsx                               # Main chat UI, Chat/Agent/Voice mode switcher, Web Speech + Fish Audio Voice mode, JSON backup export, shared chat flows, two-window localStorage sync, Nemotron auto-naming, daily OpenRouter credit counter, and MCP tool-calling loop
+│   ├── App.tsx                               # Main chat UI, Chat/Voice/Agent mode switcher, Web Speech + Fish Audio S3 Pro Voice mode, phone-only camera capture trigger, JSON backup export, shared chat flows, two-window localStorage sync, Nemotron auto-naming, daily OpenRouter credit counter, and MCP tool-calling loop
 │   ├── index.css                             # Tailwind CSS v4 styles, Neon Black / Minimalist Light themes, dynamic accent color variables, Effort slider, and scrollbars
 │   ├── main.tsx                              # React root mount importing bundled KaTeX, Highlight.js, and application styles
 │   ├── components/                           # Reusable React modal and UI components
 │   │   ├── AboutModal.tsx                    # Standalone About nanobot modal with H-5 storage/threat-model privacy disclosures, external links, and service credits
 │   │   ├── AuthModal.tsx                     # Username/password sign-up and sign-in modal enforcing valid Supabase Auth sessions
+│   │   ├── MobileCameraModal.tsx             # Phone-only camera modal for shooting photos and videos with native system camera fallback
 │   │   └── SettingsModal.tsx                 # Two-column settings modal for Account, Theme & Colour palettes, AI Configuration, MCP Add-ons OAuth/tokens, About disclosures, Sign Out, and Delete Account
 │   └── lib/                                  # Frontend utility, cryptography, API client, and storage modules
 │       ├── crypto.ts                         # Web Crypto PBKDF2 key derivation and fail-closed AES-256-GCM encryption/decryption helpers
-│       ├── fileReader.ts                     # Client-side document/spreadsheet/PDF text extractor and Python reader script synthesizer
+│       ├── fileReader.ts                     # Client-side document/spreadsheet/PDF/video extractor and Python reader script synthesizer
 │       ├── indexedDb.ts                      # Browser IndexedDB storage for raw user-uploaded files and cleanup helpers
 │       ├── jsonExport.ts                     # Client-side JSON chat backup builder and downloader (DO_NOT_EDIT_BACKUP_FOR_nanobot.json)
 │       ├── localChatStorage.ts               # Browser-local persistence for regular chats, dedicated incognito chats, local file outputs/reader scripts, fail-closed lock handling, and cleanup helpers
@@ -62,7 +63,7 @@ nanobot/                                      # Privacy-first, source-available 
 │       ├── supabase.ts                       # Supabase Auth client, @nanobot.internal email generation, RPC lookups, profile management, and account deletion cleanup
 │       ├── tavily.ts                         # Tavily web search, URL extraction, and Deep Research (mini/pro) client
 │       ├── theme.ts                          # Theme and dynamic 8-family lightest-to-darkest accent color palette definitions and CSS variable helpers
-│       ├── voice.ts                          # Fish Audio S2.1 Pro voice registry, Random voice tag extractor, speech sanitizer, and OpenRouter TTS client
+│       ├── voice.ts                          # Fish Audio S3 Pro fixed voice configuration, speech sanitizer, and OpenRouter TTS client
 │       └── workerClient.ts                   # Typed Cloudflare Worker REST API client for shared chats, daily OpenRouter credit counter, MCP OAuth/tools, admin actions, and synced user preferences
 ├── supabase/                                 # Supabase PostgreSQL schema and database migrations
 │   ├── schema.sql                            # Reference Supabase schema, RLS policies, composite ownership constraints, and RPCs
@@ -85,5 +86,5 @@ nanobot/                                      # Privacy-first, source-available 
 ```
 
 ## 📢 Latest Updates
-<!-- Updated Latest Updates for fail-closed MCP diagnostic logging and JSON/PDF export regression verification [Commented by: Google AI Studio on 05/12/2026 16:21] -->
-- **CI TypeScript Cleanup & Fail-Closed Diagnostic Logging**: Verified removal of the unused `src/lib/pdfExport.ts` module and `jspdf` dependency in favor of validated JSON export (`src/lib/jsonExport.ts`), refactored the diagnostic `record()` logger in `scripts/verify_mcp_backend.ts` to a fail-closed 3-parameter allowlist (`category`, `name`, `status`) with fixed `'Diagnostic details suppressed.'` storage and zero dynamic details in console output, and added AST/manifest regression checks in both verification suites.
+<!-- Updated Latest Updates for Fish Audio S3 Pro upgrade, fixed voice ID, and verified phone-only Use Camera support across all modes [Commented by: Google AI Studio on 07/12/2026 16:51] -->
+- **Fish Audio S3 Pro Fixed Voice & Mobile Camera Uploads**: Removed the voice selection button and modal to standardize Voice mode on `fish-audio/s3-pro:free` with fixed voice ID `711cf3ed00ab441a8f54a45058047b7a`, and added a mobile-only `Use Camera` option directly below `Upload File` in the `+` menu across Chat, Voice, and Agent modes (matching mobile user agents and `< 768px` mobile viewports) with live photo/video capture and synchronous system camera fallback (`src/components/MobileCameraModal.tsx`, `src/lib/fileReader.ts`).

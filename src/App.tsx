@@ -2,9 +2,10 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { AuthModal } from './components/AuthModal';
-// Imported SettingsModal, AboutModal, dynamic Theme/Accent system, and Fish Audio S2.1 Pro Voice utilities [Commented by: Google AI Studio on 28/11/2026 06:55]
+// Imported SettingsModal, AboutModal, MobileCameraModal, dynamic Theme/Accent system, and fixed Fish Audio S3 Pro Voice utilities [Commented by: Google AI Studio on 07/12/2026 16:20]
 import { SettingsModal, AppTheme } from './components/SettingsModal';
 import { AboutModal } from './components/AboutModal';
+import { MobileCameraModal } from './components/MobileCameraModal';
 import {
   AccentPreference,
   DEFAULT_ACCENT_PREFERENCE,
@@ -13,12 +14,8 @@ import {
   isValidHexColor,
 } from './lib/theme';
 import {
-  ALL_VOICE_CHOICES,
-  RANDOM_VOICE_ID,
+  FIXED_VOICE_ID,
   buildVoiceSystemInstructions,
-  extractVoiceChoiceFromResponse,
-  getVoiceOptionById,
-  isValidVoiceId,
   synthesizeFishSpeech,
 } from './lib/voice';
 // Imported Supabase account/session helpers only; chat & file-output Supabase persistence removed under H-5 [Commented by: Google AI Studio on 28/11/2026 07:32]
@@ -211,6 +208,20 @@ function sanitizeAiGeneratedChatTitle(rawTitle: string): string {
     .trim();
 }
 
+// Detect phone/mobile environments cleanly via client hints, mobile UA, or mobile viewport width (<= 767px) [Commented by: Google AI Studio on 07/12/2026 16:51]
+function detectPhoneDevice(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const navWithUaData = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  if (navWithUaData.userAgentData?.mobile) return true;
+  const ua = navigator.userAgent || '';
+  if (/Android|webOS|iPhone|iPod|BlackBerry|IEMobile|Opera Mini|Mobi/i.test(ua)) return true;
+  const isSmallViewport =
+    typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : window.innerWidth < 768;
+  return isSmallViewport;
+}
+
 export default function App() {
   // Session & Auth State
   // Removed top notification toastNotice state entirely per user request [Commented by: Google AI Studio on 30/10/2026 11:00 PM]
@@ -358,19 +369,18 @@ export default function App() {
   const chatAreaRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
 
-  // Composer plus popup menu, Deep Research / Learn Step By Step modes, Reasoning Effort, Workspace Mode (Chat/Agent/Voice), and Fish Audio Voice state [Commented by: Google AI Studio on 28/11/2026 06:55]
+  // Composer plus popup menu, phone-only camera capture modal, Deep Research / Learn Step By Step modes, Reasoning Effort, Workspace Mode, and Voice state [Commented by: Google AI Studio on 07/12/2026 16:20]
   const [isPlusMenuOpen, setIsPlusMenuOpen] = useState(false);
+  const [isPhoneDevice, setIsPhoneDevice] = useState<boolean>(() => detectPhoneDevice());
+  const [isMobileCameraOpen, setIsMobileCameraOpen] = useState(false);
+  const [cameraFallbackAccept, setCameraFallbackAccept] = useState<'image/*,video/*' | 'image/*' | 'video/*'>('image/*,video/*');
   const [composerMode, setComposerMode] = useState<'normal' | 'deep_research' | 'learn_step_by_step'>('normal');
   const [isSuperDeepResearch, setIsSuperDeepResearch] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'low' | 'medium' | 'high'>('medium');
   const [workspaceMode, setWorkspaceMode] = useState<'chat' | 'agent' | 'voice'>('chat');
-  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(() => {
-    const saved = localStorage.getItem('nanobot_voice_id') || '';
-    return isValidVoiceId(saved) ? saved : RANDOM_VOICE_ID;
-  });
-  const [isChooseVoiceOpen, setIsChooseVoiceOpen] = useState(false);
   const [isListeningVoice, setIsListeningVoice] = useState(false);
   const [liveSpeechInterim, setLiveSpeechInterim] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
@@ -378,13 +388,28 @@ export default function App() {
   const [isSynthesizingAudio, setIsSynthesizingAudio] = useState(false);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
-  const [activeVoiceLabel, setActiveVoiceLabel] = useState<string | null>(null);
   const [audioGenerationId, setAudioGenerationId] = useState<string | null>(null);
   const speechRecognitionRef = useRef<any>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const currentAudioUrlRef = useRef<string | null>(null);
   const latestVoiceTranscriptRef = useRef<string>('');
   const shouldSubmitVoiceRef = useRef<boolean>(false);
+
+  // Keep phone-device detection synchronized with viewport / orientation changes [Commented by: Google AI Studio on 07/12/2026 16:20]
+  useEffect(() => {
+    const syncPhoneState = () => setIsPhoneDevice(detectPhoneDevice());
+    window.addEventListener('resize', syncPhoneState);
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 767px)') : null;
+    if (mq && typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', syncPhoneState);
+    }
+    return () => {
+      window.removeEventListener('resize', syncPhoneState);
+      if (mq && typeof mq.removeEventListener === 'function') {
+        mq.removeEventListener('change', syncPhoneState);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isPlusMenuOpen) return;
@@ -414,7 +439,7 @@ export default function App() {
     }
   }, [currentUser]);
 
-  // Hydrate Theme, Accent Colour, and Fish Audio Voice preferences from cloud for authenticated sessions [Commented by: Google AI Studio on 28/11/2026 06:55]
+  // Hydrate Theme and Accent Colour preferences from cloud for authenticated sessions (voice selection removed) [Commented by: Google AI Studio on 07/12/2026 16:20]
   useEffect(() => {
     if (!currentUser?.id) return;
     let cancelled = false;
@@ -436,10 +461,6 @@ export default function App() {
             family: prefs.accent_family,
             color: prefs.accent_color,
           });
-        }
-        if (prefs.voice_id && isValidVoiceId(prefs.voice_id)) {
-          setSelectedVoiceId(prefs.voice_id);
-          localStorage.setItem('nanobot_voice_id', prefs.voice_id);
         }
       })
       .catch(() => {});
@@ -530,7 +551,7 @@ export default function App() {
           stopVoiceAndAudio();
           setHasVoiceSessionStarted(false);
           setWorkspaceMode('chat');
-          setIsChooseVoiceOpen(false);
+          setIsMobileCameraOpen(false);
           setIsGenerating(false);
           setChats([]);
           chatsRef.current = [];
@@ -1596,7 +1617,6 @@ export default function App() {
       currentAudioUrlRef.current = null;
     }
     setLastAudioUrl(null);
-    setActiveVoiceLabel(null);
     setAudioGenerationId(null);
   };
 
@@ -1623,17 +1643,6 @@ export default function App() {
     setReasoningAccordionOpen(false);
     setActiveSources([]);
     if (textareaRef.current) textareaRef.current.style.height = `${INPUT_MIN_HEIGHT}px`;
-  };
-
-  // Persist user's Fish Audio voice selection locally and to cloud preferences [Commented by: Google AI Studio on 28/11/2026 06:55]
-  const handleSelectVoice = (voiceId: string) => {
-    if (!isValidVoiceId(voiceId)) return;
-    setSelectedVoiceId(voiceId);
-    localStorage.setItem('nanobot_voice_id', voiceId);
-    setIsChooseVoiceOpen(false);
-    if (currentUser) {
-      workerClient.updatePreferences({ voice_id: voiceId }).catch(() => {});
-    }
   };
 
   // Toggle HTML5 audio playback for the latest generated Fish Audio clip [Commented by: Google AI Studio on 28/11/2026 06:55]
@@ -1680,9 +1689,8 @@ export default function App() {
   const visibleChats = isIncognito ? incognitoChats : chats;
   const activeChat = visibleChats.find((c) => c.id === activeChatId);
 
-  // File Upload Handler (Non-images get Python reader analysis with "Reading Files" status)
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
+  // Process selected or camera-captured files through analyzer and attach to composer [Commented by: Google AI Studio on 07/12/2026 16:20]
+  const processUploadedFiles = async (files: File[]) => {
     if (files.length === 0) return;
 
     for (const file of files) {
@@ -1699,8 +1707,37 @@ export default function App() {
         setCurrentStatus(null);
       }
     }
+  };
+
+  // File Upload Handler (Non-images get Python reader analysis with "Reading Files" status)
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    await processUploadedFiles(files);
 
     if (fileInputRef.current) fileInputRef.current.value = '';
+    if (cameraInputRef.current) cameraInputRef.current.value = '';
+  };
+
+  // Open phone camera capture UI (with native camera app fallback) across Chat, Voice, and Agent modes [Commented by: Google AI Studio on 07/12/2026 16:20]
+  const handleOpenPhoneCamera = () => {
+    setIsPlusMenuOpen(false);
+    setIsMobileCameraOpen(true);
+  };
+
+  const handleTriggerSystemCamera = (captureKind?: 'photo' | 'video') => {
+    const nextAccept =
+      captureKind === 'photo'
+        ? 'image/*'
+        : captureKind === 'video'
+        ? 'video/*'
+        : 'image/*,video/*';
+    setCameraFallbackAccept(nextAccept);
+    // Trigger hidden camera file input synchronously inside user click gesture so iOS/Android browsers never block it [Commented by: Google AI Studio on 07/12/2026 16:51]
+    if (cameraInputRef.current) {
+      cameraInputRef.current.accept = nextAccept;
+      cameraInputRef.current.setAttribute('capture', 'environment');
+      cameraInputRef.current.click();
+    }
   };
 
   // Remove attachment
@@ -1821,7 +1858,7 @@ export default function App() {
     if (!isEditMode) {
       attachments.forEach((att) => {
         displayAttachments.push({
-          type: att.isImage ? 'image' : 'file',
+          type: att.isImage ? 'image' : att.isVideo ? 'video' : 'file',
           name: att.name,
           fileId: att.fileId,
           isLocalMissing: false
@@ -2113,7 +2150,7 @@ export default function App() {
       !isVoiceTurn && composerMode === 'learn_step_by_step'
         ? `\n8. Learn Step By Step Mode (ACTIVE): Act as an encouraging, structured master tutor guiding the user step by step. Always organize explanations into clear, numbered progressive steps (Step 1, Step 2, Step 3, etc.). For each step: explain the intuition and "why" before technical details, provide a concrete worked example or analogy, point out common mistakes to avoid, and end with a brief comprehension check or next-step prompt so the user learns actively.`
         : '';
-    const voiceModePrompt = isVoiceTurn ? buildVoiceSystemInstructions(selectedVoiceId) : '';
+    const voiceModePrompt = isVoiceTurn ? buildVoiceSystemInstructions() : '';
     // Updated system identity to source available AI chat bot [Commented by: Google AI Studio on 29/10/2026 09:00 PM]
     const systemPrompt = `You are 'nanobot', a privacy first, source available AI chat bot. You can process text, images, and files seamlessly. Current Date/Time: ${getCurrentDateTime()}.
 Follow these guidelines strictly:
@@ -2389,15 +2426,13 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
               }
             }
 
-            // Accumulate content tokens (strip inline <voice>...</voice> selection wrapper from live Voice transcript display) [Commented by: Google AI Studio on 28/11/2026 06:55]
+            // Accumulate content tokens directly for streaming transcript display [Commented by: Google AI Studio on 07/12/2026 16:20]
             const token = delta.content || '';
             if (token) {
               setIsThinking(false);
               setReasoningAccordionOpen(false);
               currentOutput += token;
-              targetContentRef.current = isVoiceTurn
-                ? currentOutput.replace(/<voice>[\s\S]*?<\/voice>/gi, '').trimStart()
-                : currentOutput;
+              targetContentRef.current = currentOutput;
             }
           } catch {
             // Ignore partial stream parse errors
@@ -2569,11 +2604,8 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           : 'No response received.';
       }
 
-      // Resolve Fish Audio voice selection (including Random <voice>...</voice> tag parsing) and strip wrapper tag from stored answer [Commented by: Google AI Studio on 28/11/2026 06:55]
-      const voiceResolution = isVoiceTurn
-        ? extractVoiceChoiceFromResponse(currentOutput, selectedVoiceId)
-        : null;
-      const finalAssistantText = voiceResolution ? voiceResolution.cleanedText : currentOutput;
+      // Keep assistant output directly and store fixed Fish Audio S3 Pro voice ID metadata on Voice turns [Commented by: Google AI Studio on 07/12/2026 16:20]
+      const finalAssistantText = currentOutput;
       targetContentRef.current = finalAssistantText;
       setStreamDisplayContent(finalAssistantText);
 
@@ -2588,11 +2620,10 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           model: 'nvidia/nemotron-3.5-super-vl:free',
           reasoningEffort: isVoiceTurn ? 'none' : reasoningEffort,
           composerMode: isVoiceTurn ? 'voice' : composerMode,
-          ...(voiceResolution
+          ...(isVoiceTurn
             ? {
                 mode: 'voice',
-                voiceId: voiceResolution.resolvedVoiceId,
-                voiceName: voiceResolution.resolvedVoiceName,
+                voiceId: FIXED_VOICE_ID,
               }
             : {}),
         },
@@ -2656,11 +2687,11 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
         }
       }
 
-      // Synthesize speech via fish-audio/s2.1-pro-free:free respecting user's model_training preference and play audio automatically [Commented by: Google AI Studio on 28/11/2026 06:55]
-      if (isVoiceTurn && voiceResolution && !signal.aborted && finalAssistantText.trim()) {
+      // Synthesize speech via fish-audio/s3-pro:free using fixed voice ID respecting user's model_training preference and play audio automatically [Commented by: Google AI Studio on 07/12/2026 16:20]
+      if (isVoiceTurn && !signal.aborted && finalAssistantText.trim()) {
         setVoiceError(null);
         setIsSynthesizingAudio(true);
-        setCurrentStatus(`Generating Voice Audio (${voiceResolution.resolvedVoiceName})...`);
+        setCurrentStatus('Generating Voice Audio...');
         try {
           if (audioElementRef.current) {
             audioElementRef.current.pause();
@@ -2675,7 +2706,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
           const speechResult = await synthesizeFishSpeech({
             openrouterKey: orKey,
             text: finalAssistantText,
-            voiceId: voiceResolution.resolvedVoiceId,
+            voiceId: FIXED_VOICE_ID,
             modelTrainingEnabled: !isIncognito && currentUser?.model_training !== false,
             signal,
             onRequestDispatched: recordOpenRouterRequest,
@@ -2683,7 +2714,6 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
 
           currentAudioUrlRef.current = speechResult.audioUrl;
           setLastAudioUrl(speechResult.audioUrl);
-          setActiveVoiceLabel(voiceResolution.resolvedVoiceName);
           setAudioGenerationId(speechResult.generationId);
 
           const audio = new Audio(speechResult.audioUrl);
@@ -3811,7 +3841,13 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                             <div className="mt-2 text-xs text-neutral-400 space-y-1.5 border-t border-neutral-700/60 pt-1.5">
                               {m.displayAttachments.map((att, aIdx) => (
                                 <div key={aIdx} className="flex items-center gap-2 flex-wrap">
-                                  <span>{att.type === 'image' ? '🖼️ Image' : `📄 ${att.name}`}</span>
+                                  <span>
+                                    {att.type === 'image'
+                                      ? '🖼️ Image'
+                                      : att.type === 'video'
+                                      ? `🎬 ${att.name}`
+                                      : `📄 ${att.name}`}
+                                  </span>
                                   {att.isLocalMissing ? (
                                     <span
                                       className="text-[10px] text-amber-300 bg-amber-950/60 border border-amber-800/60 px-1.5 py-0.5 rounded font-mono"
@@ -4174,11 +4210,19 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
               )}
             </div>
           )}
-          {/* Shared file input usable from both Chat mode + menu and Voice mode + upload button [Commented by: Google AI Studio on 28/11/2026 06:55] */}
+          {/* Shared file and phone-camera inputs usable across Chat, Voice, and Agent modes [Commented by: Google AI Studio on 07/12/2026 16:20] */}
           <input
             ref={fileInputRef}
             type="file"
             multiple
+            onChange={handleFileUpload}
+            className="hidden"
+          />
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept={cameraFallbackAccept}
+            capture="environment"
             onChange={handleFileUpload}
             className="hidden"
           />
@@ -4201,7 +4245,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
               </button>
             </div>
           ) : workspaceMode === 'voice' ? (
-            /* Voice Mode UI: centered Microphone button, left + file upload button, and Choose Voice button [Commented by: Google AI Studio on 28/11/2026 06:55] */
+            /* Voice Mode UI: left + menu (phone camera option below upload) and centered Microphone button (voice picker removed) [Commented by: Google AI Studio on 07/12/2026 16:22] */
             <div className="w-full flex flex-col items-center gap-3">
               {voiceError && (
                 <div className="w-full max-w-lg px-3.5 py-2 rounded-xl bg-red-950/85 border border-red-600/60 text-red-200 text-xs flex items-center justify-between shadow-lg">
@@ -4233,6 +4277,8 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                           alt={att.name}
                           className="w-8 h-8 rounded object-cover"
                         />
+                      ) : att.isVideo ? (
+                        <span aria-hidden="true">🎬</span>
                       ) : (
                         <span>📄</span>
                       )}
@@ -4273,11 +4319,6 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                       >
                         {isPlayingAudio ? 'Pause Audio' : 'Play Audio'}
                       </button>
-                      {activeVoiceLabel && (
-                        <span className="text-[11px] text-neutral-400">
-                          Voice: <span className="font-semibold accent-text">{activeVoiceLabel}</span>
-                        </span>
-                      )}
                       {audioGenerationId && (
                         <span className="text-[10px] font-mono text-neutral-500 hidden sm:inline">
                           ID: {audioGenerationId.slice(0, 12)}
@@ -4289,19 +4330,58 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
               )}
 
               <div className="flex items-center justify-center gap-4">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Upload File"
-                  aria-label="Upload File"
-                  className={`w-11 h-11 rounded-full border flex items-center justify-center text-lg font-bold transition-colors cursor-pointer ${
-                    theme === 'Minimalist Light'
-                      ? 'bg-white border-neutral-300 text-neutral-800 hover:bg-neutral-100 shadow-md'
-                      : 'bg-[#111] border-[#333] text-white hover:border-neutral-500 neon-glow'
-                  }`}
-                >
-                  +
-                </button>
+                <div ref={plusMenuRef} className="relative flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isPhoneDevice) {
+                        setIsPlusMenuOpen((prev) => !prev);
+                      } else {
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    aria-expanded={isPhoneDevice ? isPlusMenuOpen : undefined}
+                    aria-haspopup={isPhoneDevice ? 'menu' : undefined}
+                    title={isPhoneDevice ? 'Actions: Upload File, Use Camera' : 'Upload File'}
+                    aria-label={isPhoneDevice ? 'Actions: Upload File, Use Camera' : 'Upload File'}
+                    className={`w-11 h-11 rounded-full border flex items-center justify-center text-lg font-bold transition-colors cursor-pointer ${
+                      theme === 'Minimalist Light'
+                        ? 'bg-white border-neutral-300 text-neutral-800 hover:bg-neutral-100 shadow-md'
+                        : 'bg-[#111] border-[#333] text-white hover:border-neutral-500 neon-glow'
+                    }`}
+                  >
+                    +
+                  </button>
+
+                  {isPhoneDevice && isPlusMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute bottom-full left-0 mb-2 w-48 bg-black text-white border border-[#2f2f2f] rounded-xl shadow-2xl p-1.5 z-40 flex flex-col gap-0.5"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setIsPlusMenuOpen(false);
+                          fileInputRef.current?.click();
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium text-white hover:bg-[#1a1a1a] flex items-center gap-2.5 cursor-pointer transition-colors"
+                      >
+                        <span aria-hidden="true">📁</span>
+                        <span>Upload File</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={handleOpenPhoneCamera}
+                        className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium text-white hover:bg-[#1a1a1a] flex items-center gap-2.5 cursor-pointer transition-colors"
+                      >
+                        <span aria-hidden="true">📷</span>
+                        <span>Use Camera</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -4349,21 +4429,6 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                     </svg>
                   )}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsChooseVoiceOpen(true)}
-                  className={`px-3.5 py-2.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer flex flex-col items-start leading-tight ${
-                    theme === 'Minimalist Light'
-                      ? 'bg-white border-neutral-300 text-neutral-800 hover:bg-neutral-100 shadow-md'
-                      : 'bg-[#111] border-[#333] text-white hover:border-neutral-500'
-                  }`}
-                >
-                  <span>Choose Voice</span>
-                  <span className="text-[10px] accent-text font-normal">
-                    {getVoiceOptionById(selectedVoiceId).name}
-                  </span>
-                </button>
               </div>
             </div>
           ) : (
@@ -4390,6 +4455,8 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                         alt={att.name}
                         className="w-8 h-8 rounded object-cover"
                       />
+                    ) : att.isVideo ? (
+                      <span aria-hidden="true">🎬</span>
                     ) : (
                       <span>📄</span>
                     )}
@@ -4441,7 +4508,11 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                         ? 'text-neutral-600 hover:text-neutral-900'
                         : 'text-neutral-400 hover:text-white'
                     }`}
-                    title="Actions: Upload File, Deep Research, Learn Step By Step"
+                    title={
+                      isPhoneDevice
+                        ? 'Actions: Upload File, Use Camera, Deep Research, Learn Step By Step'
+                        : 'Actions: Upload File, Deep Research, Learn Step By Step'
+                    }
                   >
                     ➕
                   </button>
@@ -4463,6 +4534,17 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
                         <span aria-hidden="true">📁</span>
                         <span>Upload File</span>
                       </button>
+                      {isPhoneDevice && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleOpenPhoneCamera}
+                          className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium text-white hover:bg-[#1a1a1a] flex items-center gap-2.5 cursor-pointer transition-colors"
+                        >
+                          <span aria-hidden="true">📷</span>
+                          <span>Use Camera</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         role="menuitem"
@@ -4698,7 +4780,7 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
             stopVoiceAndAudio();
             setHasVoiceSessionStarted(false);
             setWorkspaceMode('chat');
-            setIsChooseVoiceOpen(false);
+            setIsMobileCameraOpen(false);
             setIsGenerating(false);
             stopStreamSmoothing();
             setCurrentUser(null);
@@ -4767,68 +4849,16 @@ ${customInstructions ? `Custom User Instructions: ${customInstructions}` : ''}`;
         theme={theme}
       />
 
-      {/* Choose Voice Popup Modal for Voice Mode (Random + 8 documented Fish Audio S2.1 Pro voices) [Commented by: Google AI Studio on 28/11/2026 06:55] */}
-      {isChooseVoiceOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="choose-voice-modal-title"
-          className="fixed inset-0 z-60 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
-        >
-          <div className={`w-full max-w-md rounded-2xl p-6 shadow-2xl border space-y-4 animate-in fade-in zoom-in-95 duration-150 ${
-            theme === 'Minimalist Light'
-              ? 'bg-white border-neutral-300 text-neutral-900'
-              : 'bg-[#121212] border-[#2b2b2b] text-white'
-          }`}>
-            <div className="flex items-center justify-between pb-2 border-b border-inherit opacity-90">
-              <div>
-                {/* Removed Choose Voice modal header subtitle text per user selection [Commented by: Google AI Studio on 28/11/2026 06:57] */}
-                <h3 id="choose-voice-modal-title" className="text-base font-bold font-serif">
-                  Choose Voice
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsChooseVoiceOpen(false)}
-                aria-label="Close Choose Voice modal"
-                className="text-neutral-400 hover:text-white cursor-pointer text-sm"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="space-y-1.5 max-h-[55vh] overflow-y-auto pr-1">
-              {ALL_VOICE_CHOICES.map((voice) => {
-                const isSelected = selectedVoiceId === voice.id;
-                return (
-                  <button
-                    key={voice.id}
-                    type="button"
-                    onClick={() => handleSelectVoice(voice.id)}
-                    className={`w-full text-left px-3.5 py-2.5 rounded-xl border transition-colors cursor-pointer flex items-center justify-between gap-3 ${
-                      isSelected
-                        ? 'accent-soft-box border accent-border'
-                        : theme === 'Minimalist Light'
-                        ? 'bg-neutral-50 border-neutral-200 hover:bg-neutral-100 text-neutral-900'
-                        : 'bg-[#181818] border-[#282828] hover:border-neutral-600 text-white'
-                    }`}
-                  >
-                    <div>
-                      <div className="text-xs font-bold">{voice.name}</div>
-                      <div className={`text-[11px] mt-0.5 ${isSelected ? 'opacity-90' : 'text-neutral-400'}`}>
-                        {voice.description}
-                      </div>
-                    </div>
-                    {isSelected && (
-                      <span className="text-xs font-bold shrink-0">✓</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Mobile Phone Camera Modal for Photo and Video Capture across Chat, Voice, and Agent modes [Commented by: Google AI Studio on 07/12/2026 16:20] */}
+      <MobileCameraModal
+        isOpen={isMobileCameraOpen}
+        theme={theme}
+        onClose={() => setIsMobileCameraOpen(false)}
+        onCaptureFile={(file) => {
+          void processUploadedFiles([file]);
+        }}
+        onFallbackSystemCamera={handleTriggerSystemCamera}
+      />
 
       {/* Quick Preview Tooltip for sidebar chat title hover without selecting [Commented by: Google AI Studio on 23/10/2026 12:40 PM] */}
       {quickPreview && (

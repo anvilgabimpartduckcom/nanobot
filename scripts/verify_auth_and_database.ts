@@ -3179,7 +3179,7 @@ async function runAuthAndDatabaseTests() {
       await synthesizeFishSpeech({
         openrouterKey: p1EncOr,
         text: 'Hello',
-        voiceId: 'random',
+        voiceId: '711cf3ed00ab441a8f54a45058047b7a',
         modelTrainingEnabled: false,
       });
     } catch {
@@ -3228,6 +3228,104 @@ async function runAuthAndDatabaseTests() {
     rejectedCipherSave && settingsOverwriteGuards,
     '27.8 Locked or Failed Credentials Never Overwrite Stored Encrypted DB Values',
     'updateUserProfileInSupabase rejects enc: ciphertext and SettingsModal omits untouched locked columns from Supabase updates.'
+  );
+
+  // =========================================================================
+  // 28. Fish Audio S3 Pro Fixed Voice & Phone-Only Camera Tests [Commented by: Google AI Studio on 07/12/2026 16:21]
+  // =========================================================================
+  console.log('\n--- 28. Fish Audio S3 Pro & Phone Camera Verification Tests ---');
+
+  const voiceModuleContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/voice.ts'), 'utf8');
+  const mobileCameraModalContent = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/MobileCameraModal.tsx'),
+    'utf8'
+  );
+  const { FIXED_VOICE_ID: exportedFixedVoiceId, VOICE_CHAT_MODEL: exportedVoiceModel, buildVoiceSystemInstructions: buildVoicePrompt } =
+    await import('../src/lib/voice');
+
+  const capturedTtsPayload: { model?: unknown; voice?: unknown } = {};
+  const origFetch28 = globalThis.fetch;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body || '{}')) as { model?: unknown; voice?: unknown };
+    capturedTtsPayload.model = parsed.model;
+    capturedTtsPayload.voice = parsed.voice;
+    return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), {
+      status: 200,
+      headers: { 'Content-Type': 'audio/mpeg', 'X-Generation-Id': 'gen-s3-pro-test' },
+    });
+  }) as typeof fetch;
+
+  const origCreateObjectUrl = URL.createObjectURL;
+  (URL as unknown as { createObjectURL: (obj: Blob) => string }).createObjectURL = () => 'blob:nanobot-s3-pro-test';
+
+  try {
+    await synthesizeFishSpeech({
+      openrouterKey: 'sk-or-v1-unit-test-token',
+      text: '[calm] Testing Fish Audio S3 Pro synthesis.',
+      modelTrainingEnabled: false,
+    });
+  } finally {
+    globalThis.fetch = origFetch28;
+    (URL as unknown as { createObjectURL: typeof URL.createObjectURL }).createObjectURL = origCreateObjectUrl;
+  }
+
+  const fixedVoiceAndModelOk =
+    exportedFixedVoiceId === '711cf3ed00ab441a8f54a45058047b7a' &&
+    exportedVoiceModel === 'fish-audio/s3-pro:free' &&
+    capturedTtsPayload.model === 'fish-audio/s3-pro:free' &&
+    capturedTtsPayload.voice === '711cf3ed00ab441a8f54a45058047b7a' &&
+    !voiceModuleContent.includes('s2.1-pro') &&
+    !voiceModuleContent.includes('ALL_VOICE_CHOICES') &&
+    !voiceModuleContent.includes('FISH_VOICES') &&
+    !buildVoicePrompt().includes('<voice>') &&
+    !appContent.includes('Choose Voice') &&
+    !appContent.includes('isChooseVoiceOpen') &&
+    appContent.includes('synthesizeFishSpeech');
+
+  assert(
+    fixedVoiceAndModelOk,
+    '28.1 Fish Audio S3 Pro Model, Fixed Voice ID & Choose Voice Removal',
+    'Uses fish-audio/s3-pro:free with fixed voice 711cf3ed00ab441a8f54a45058047b7a and removes all Choose Voice UI/selection logic.'
+  );
+
+  // Check phone-only Use Camera button appears directly below Upload File in both Voice mode and Chat/Agent composer + menus
+  const voiceUiStart = appContent.indexOf("workspaceMode === 'voice' ? (");
+  const voiceUiEnd = appContent.indexOf('placeholder="Ask Anything..."', voiceUiStart);
+  const voiceUiSlice =
+    voiceUiStart !== -1 && voiceUiEnd > voiceUiStart ? appContent.slice(voiceUiStart, voiceUiEnd) : '';
+
+  const voiceMenuHasUseCameraBelowUpload =
+    voiceUiSlice.includes('isPhoneDevice && isPlusMenuOpen') &&
+    voiceUiSlice.indexOf('<span>Upload File</span>') !== -1 &&
+    voiceUiSlice.indexOf('<span>Use Camera</span>') > voiceUiSlice.indexOf('<span>Upload File</span>');
+
+  const composerMenuHasUseCameraBelowUpload =
+    composerBarSlice.includes('{isPhoneDevice && (') &&
+    composerBarSlice.indexOf('<span>Upload File</span>') !== -1 &&
+    composerBarSlice.indexOf('<span>Use Camera</span>') > composerBarSlice.indexOf('<span>Upload File</span>');
+
+  const { analyzeFileWithScript: analyzeCapturedFile, isVideoFile: detectVideo } = await import('../src/lib/fileReader');
+  const fakeCapturedVideo = new File([new Uint8Array([0x00, 0x00, 0x00, 0x18])], 'camera-video-test.webm', {
+    type: 'video/webm',
+  });
+  const analyzedVideo = await analyzeCapturedFile(fakeCapturedVideo);
+
+  const phoneCameraWiringOk =
+    voiceMenuHasUseCameraBelowUpload &&
+    composerMenuHasUseCameraBelowUpload &&
+    appContent.includes('detectPhoneDevice') &&
+    appContent.includes('capture="environment"') &&
+    appContent.includes('<MobileCameraModal') &&
+    mobileCameraModalContent.includes('getUserMedia') &&
+    mobileCameraModalContent.includes('MediaRecorder') &&
+    mobileCameraModalContent.includes('Take Photo') &&
+    detectVideo(fakeCapturedVideo) &&
+    analyzedVideo.isVideo === true;
+
+  assert(
+    phoneCameraWiringOk,
+    '28.2 Phone-Only Use Camera Across Chat, Voice & Agent Modes + Video Attachment Support',
+    'Shows Use Camera below Upload File only on phone devices across all three modes and handles captured photo/video uploads safely.'
   );
 
   console.log('\n============================================================');

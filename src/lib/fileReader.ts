@@ -7,6 +7,8 @@ export interface ProcessedFile {
   type: string;
   size: number;
   isImage: boolean;
+  // Flag video attachments captured via phone camera or uploaded directly [Commented by: Google AI Studio on 07/12/2026 16:19]
+  isVideo?: boolean;
   contentSnippet: string;
   outputType: 'text_extraction' | 'reader_script' | 'image_metadata';
   generatedReaderCode?: string;
@@ -17,6 +19,11 @@ export interface ProcessedFile {
 // Check if a file is an image
 export function isImageFile(file: File): boolean {
   return file.type.startsWith('image/') || /\.(jpg|jpeg|png|gif|webp|svg|bmp)$/i.test(file.name);
+}
+
+// Check if a file is a video [Commented by: Google AI Studio on 07/12/2026 16:19]
+export function isVideoFile(file: File): boolean {
+  return file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(file.name);
 }
 
 // Generate stable unique file ID
@@ -159,6 +166,26 @@ for (tbl,) in tables:
     cursor.execute(f"SELECT * FROM {tbl} LIMIT 3")
     print("Sample Rows:", cursor.fetchall())`;
 
+    // Inspect video metadata and duration without decoding raw binary stream [Commented by: Google AI Studio on 07/12/2026 16:19]
+    case 'mp4':
+    case 'mov':
+    case 'webm':
+    case 'm4v':
+    case '3gp':
+    case 'mkv':
+    case 'avi':
+      return `import cv2
+
+# Inspect video file properties (${fileSize} bytes)
+cap = cv2.VideoCapture("${fileName}")
+fps = cap.get(cv2.CAP_PROP_FPS)
+frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+duration = (frame_count / fps) if fps > 0 else 0
+print(f"Video: ${fileName} | Resolution: {width}x{height} | FPS: {fps:.2f} | Duration: {duration:.2f}s | Frames: {frame_count}")
+cap.release()`;
+
     default:
       return `# General file inspection (${fileSize} bytes)
 with open("${fileName}", "rb") as f:
@@ -278,6 +305,7 @@ export async function analyzeFileWithScript(file: File): Promise<ProcessedFile> 
   const id = Date.now() + Math.random();
   const fileId = generateStableFileId();
   const isImage = isImageFile(file);
+  const isVideo = isVideoFile(file);
 
   if (isImage) {
     return new Promise((resolve, reject) => {
@@ -290,6 +318,7 @@ export async function analyzeFileWithScript(file: File): Promise<ProcessedFile> 
           type: file.type || 'image/jpeg',
           size: file.size,
           isImage: true,
+          isVideo: false,
           contentSnippet: `[Image File: ${file.name} (${file.size} bytes)]`,
           outputType: 'image_metadata',
           dataUrl: e.target?.result as string,
@@ -307,7 +336,10 @@ export async function analyzeFileWithScript(file: File): Promise<ProcessedFile> 
   let extractedContent = '';
 
   try {
-    if (ext === 'pdf') {
+    // Handle captured or uploaded video files safely without full text decoding [Commented by: Google AI Studio on 07/12/2026 16:19]
+    if (isVideo) {
+      extractedContent = `[Video File attached: ${file.name} (${file.type || 'video/mp4'}, ${file.size} bytes)]`;
+    } else if (ext === 'pdf') {
       const buffer = await file.arrayBuffer();
       const pdfText = extractTextFromPdfBuffer(buffer);
       if (pdfText) {
@@ -369,6 +401,7 @@ export async function analyzeFileWithScript(file: File): Promise<ProcessedFile> 
     type: file.type || 'application/octet-stream',
     size: file.size,
     isImage: false,
+    isVideo,
     contentSnippet: extractedContent,
     outputType: pythonScript ? 'reader_script' : 'text_extraction',
     generatedReaderCode: pythonScript,
