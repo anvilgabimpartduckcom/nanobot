@@ -35,7 +35,7 @@
     "@types/express": "^5.0.6",
     "@types/katex": "^0.16.8",
     "@types/markdown-it": "^14.2.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.7.1",
