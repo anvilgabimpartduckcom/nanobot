@@ -28,7 +28,7 @@
     "motion": "^15.0.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.4.0"
+    "vite": "^8.4.2"
   },
   "devDependencies": {
     "@types/dompurify": "^3.2.0",
