@@ -14,7 +14,7 @@
     "test": "npm run test:auth && npm run test:mcp"
   },
   "dependencies": {
-    "@google/genai": "^3.9.0",
+    "@google/genai": "^3.12.0",
     "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.5",
     "@vitejs/plugin-react": "^6.3.1",
@@ -28,7 +28,7 @@
     "motion": "^15.0.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   },
   "devDependencies": {
     "@types/dompurify": "^3.2.0",
